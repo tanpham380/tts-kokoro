@@ -48,6 +48,7 @@ The Go server: Vietnamese TTS, OpenAI-compatible API, one decode path behind a c
 - `GET /v1/models`: OpenAI model card. `GET /health`: status ok/loading/error plus load state. `GET /ready`: 200 when loaded, 503 while loading. `GET /live`: always 200.
 - `GET /metrics`: JSON counters merged with engine info. `GET /metrics/prometheus`: text exposition.
 - Errors render in the OpenAI envelope `{"error":{"message","type","param","code"}}`. Auth: `Authorization: Bearer <key>` or `X-Api-Key` when `API_KEY` is set. CORS origins come from `CORS_ORIGINS`.
+- `GET /v1/audio/speech/ws` (upgrade, no external dependency): bidirectional streaming. Client messages `start` (`input`, `voice`, `speed`, `format`, `language`), `append` (`text`), `flush`, `cancel`, `end`; server messages `ready`, `speech.audio.delta` (base64 of the format's bytes), `speech.audio.done` per finished request, `error`, `closed`. Auth also accepts `?api_key=`. The text side is an asymmetric clause accumulator: appended text leaves the buffer at the last sentence terminator (or at 400 boundary-less characters), the engine groups each dispatch first-sentence-alone then up to `ChunkTargetPhonemes`; `flush` and `end` force the buffer out; `cancel` is barge-in, it stops the running job and drops undispatched text. One job runs per session at a time, so audio never interleaves. `mp3`, `opus`, `aac` and `flac` stream through one persistent `audio.StreamEncoder`; `wav` gets the streaming header; `pcm` is headerless.
 
 ## Inference (`internal/inference/`)
 

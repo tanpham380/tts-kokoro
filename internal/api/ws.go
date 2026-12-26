@@ -33,7 +33,7 @@ const (
 )
 
 var (
-	errWSUpgrade  = errors.New("websocket: upgrade headers missing")
+	errWSUpgrade = errors.New("websocket: upgrade headers missing")
 	errWSTooLong = errors.New("websocket: message exceeds the size limit")
 	errWSOpcode  = errors.New("websocket: unknown opcode")
 )
@@ -41,10 +41,10 @@ var (
 // wsConn is one live WebSocket connection. Reads and writes are serialized:
 // writeMu guards the write side, the read side is single-goroutine by design.
 type wsConn struct {
-	conn   net.Conn
-	br     *bufio.Reader
-	client bool // test client: writes are masked, reads are not
-	maxMsg int
+	conn    net.Conn
+	br      *bufio.Reader
+	client  bool // test client: writes are masked, reads are not
+	maxMsg  int
 	writeMu sync.Mutex
 }
 
@@ -184,21 +184,31 @@ func (c *wsConn) writeFrame(op byte, payload []byte) error {
 	n := len(payload)
 	var head []byte
 	head = append(head, 0x80|op)
-	size := n
-	if c.client {
-		size |= 0x80
-	}
+	// The mask bit goes on the length byte only; the length class and the
+	// length value stay the payload's real size.
 	switch {
-	case size < 126:
-		head = append(head, byte(size))
-	case size < 1<<16:
-		head = append(head, 126, 0, 0)
-		binary.BigEndian.PutUint16(head[2:4], uint16(size))
+	case n < 126:
+		b := byte(n)
+		if c.client {
+			b |= 0x80
+		}
+		head = append(head, b)
+	case n < 1<<16:
+		b := byte(126)
+		if c.client {
+			b |= 0x80
+		}
+		head = append(head, b, 0, 0)
+		binary.BigEndian.PutUint16(head[2:4], uint16(n))
 	default:
-		head = append(head, 127)
-		var b [8]byte
-		binary.BigEndian.PutUint64(b[:], uint64(size))
-		head = append(head, b[:]...)
+		b := byte(127)
+		if c.client {
+			b |= 0x80
+		}
+		head = append(head, b)
+		var lb [8]byte
+		binary.BigEndian.PutUint64(lb[:], uint64(n))
+		head = append(head, lb[:]...)
 	}
 	out := make([]byte, 0, len(head)+n)
 	out = append(out, head...)

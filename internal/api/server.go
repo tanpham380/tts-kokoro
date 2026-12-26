@@ -60,6 +60,7 @@ func New(eng *engine.Engine, s Settings) *Server {
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/audio/speech", s.speech)
+	mux.HandleFunc("/v1/audio/speech/ws", s.speechWS)
 	mux.HandleFunc("GET /v1/voices", s.listVoices)
 	mux.HandleFunc("GET /v1/audio/voices", s.listVoices)
 	mux.HandleFunc("GET /v1/models", s.listModels)
