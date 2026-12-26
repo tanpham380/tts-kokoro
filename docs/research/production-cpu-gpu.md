@@ -64,15 +64,25 @@ khác cả prosody lẫn độ dài; hai sóng không tương quan nên
 `||w-o||/||o|| ≈ sqrt(2)`. Đây là lệch style, không phải lỗi số học; WER so
 với bản offline full mới là phép thử nội dung.
 
+WER (faster-whisper small int8, tiếng Việt) trên cùng bài đo:
+
+- offline full: 0.2539.
+- cửa sổ 10: 0.2812.
+- cửa sổ 15: 0.2734.
+
+Cửa sổ trượt thêm 2-3 điểm WER so với offline và gần bằng nhau giữa 10 và
+15; nội dung giữ được, khác biệt còn lại là prosody do lệch hàng style ở trên.
+
 ## Benchmark CPU (runner CI, cùng ngày)
 
 Server thật trên runner CPU 2 nhân, 8 request tuần tự, mỗi câu ~3.3 s âm
 thanh:
 
-- `rtf` = 0.2488 (giải nhanh hơn thời gian thực ~4 lần).
-- `latency_seconds_avg` = 0.8249, `latency_seconds_last` = 0.8133.
-- Wall 8 request: 6.71 s; `audio_seconds_total` 26.525; 8/8 thành công,
-  0 dropped phonemes.
+- Hai lần chạy trên hai runner khác nhau: `rtf` 0.2488 và 0.4966;
+  `latency_seconds_avg` 0.8249 và 1.6464. Giải nhanh hơn thời gian thực
+  2-4 lần trên CPU runner.
+- Wall 8 request: 6.71 s và 13.35 s; `audio_seconds_total` 26.525; 8/8 thành
+  công, 0 dropped phonemes.
 
 (Ghi chú trạng thái: trước bài đo này tài liệu từng ghi GPU đã chạy qua
 Python sidecar; sau khi chốt một kiến trúc, toàn bộ trạng thái trên là đúng
