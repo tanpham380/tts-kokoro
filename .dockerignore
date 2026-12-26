@@ -16,7 +16,8 @@ scripts
 samples
 
 # Local model caches and voicepacks must never be baked into an image.
-cache
+# Anchored to the root so internal/cache stays in the build context.
+/cache
 models
 voicepacks
 *.safetensors

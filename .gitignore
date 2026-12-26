@@ -13,8 +13,9 @@ dist/
 .env
 .env.local
 
-# Model weights, voicepacks and local caches.
-cache/
+# Model weights, voicepacks and local caches. Anchored to the repo root so
+# internal/cache (the audio cache package) stays tracked.
+/cache/
 models/
 voicepacks/
 outputs/
