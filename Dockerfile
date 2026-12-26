@@ -78,7 +78,8 @@ ENV HOST=0.0.0.0 \
     PRELOAD=true \
     LOG_LEVEL=info \
     BACKEND=onnx \
-    ORT_EXECUTION_PROVIDER=cuda
+    ORT_EXECUTION_PROVIDER=cuda \
+    ORT_SHARED_LIBRARY=/usr/local/lib/libonnxruntime.so
 
 VOLUME ["/models"]
 

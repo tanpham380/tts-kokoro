@@ -193,6 +193,12 @@ type session struct {
 // returning it to the OS. ORT_INTRA_OP_THREADS, ORT_INTER_OP_THREADS and
 // ORT_CPU_ARENA override the defaults; unset means the library default.
 func newSession(path, device string) (*session, error) {
+	// yalue dlopens "onnxruntime.so" by default, but the packaged library is
+	// libonnxruntime.so. Point it at the real file when ORT_SHARED_LIBRARY is
+	// set so InitializeEnvironment does not fail on the missing name.
+	if p := os.Getenv("ORT_SHARED_LIBRARY"); p != "" {
+		ort.SetSharedLibraryPath(p)
+	}
 	if err := ort.InitializeEnvironment(); err != nil {
 		return nil, err
 	}
