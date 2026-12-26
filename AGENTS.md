@@ -1,59 +1,47 @@
-# Kokoro-Vietnamese TTS Server — Agent Guide
+# AGENTS.md: tts (tts-kokoro Go)
 
-OpenAI-compatible Vietnamese TTS API. FastAPI wraps the `kokoro-vietnamese`
-package (Kokoro-82M / StyleTTS 2) and is deployed as a GPUStack custom backend.
+This file tells AI coding agents how to work in this project. It is the always-on entry point: hard constraints plus pointers. Detailed guidance lives in `docs/rules/`.
 
-## Layout
+## What this project is
 
-| Path | Role |
-|---|---|
-| `app/engine.py` | Model load, voice runtimes, phoneme fitting, scheduler, timeout, metrics |
-| `app/text/` | Vietnamese normalization: numbers, dates, units, letters, vendored word tables |
-| `app/cache.py` | Bounded LRU audio cache |
-| `app/audio.py` | float32 → mp3/wav/flac/opus/aac/pcm, concat |
-| `app/server.py` | FastAPI app, `/v1/audio/speech`, streaming, probes, request id |
-| `app/schemas.py` | Pydantic request models + the `APIError` envelope |
-| `app/voices.py` | 14 voicepacks, OpenAI aliases, `resolve()` |
-| `app/config.py` | Env-driven frozen `Settings` dataclass |
-| `app/cli.py` | argparse entrypoint (`kokoro-vi-server`) |
-| `app/ui.py` | Single-file Web Studio served at `/` |
-| `tests/` | pytest; never imports torch or `kokoro_vietnamese` |
+Vietnamese TTS server in pure Go, ported from the Python original in `../tts-kokoro/` main branch. Model: Kokoro-82M decoder + vig2p G2P. OpenAI-compatible `/v1/audio/speech` (binary, SSE, raw audio stream), `/v1/voices`, health, metrics. Module: `github.com/tanpham380/tts-kokoro`.
 
-## Commands
+## Hard constraints
+
+1. **Native output contract.** The response is the model's own audio: plain concatenation of decoded chunks. No crossfade, no gain, no peak filter. The text frontend (numbers/dates/units to spoken words) stays because it prepares input, not because it filters output. Detail: `docs/rules/native-output.md`.
+2. **Chunk grouping is the performance lever.** First sentence decodes alone; later sentences group up to `ChunkTargetPhonemes` (200) phonemes per decoder launch. Change the target only with a measurement.
+3. **One owner of the decode path.** The engine's concurrency gate serializes decodes; the cache serves repeats. No second code path touches the model.
+4. **Backpressure, not slowdown.** Concurrency gate + bounded queue; when full, shed with `503` + `Retry-After`.
+5. **Inference behind an interface.** `internal/inference.Decoder` and `Phonemizer` are the only model boundary. ONNX lives behind the `onnx` build tag; tests run with the fake.
+6. **Tables are data.** Normalization tables live in `internal/text/data/` (embedded TSVs). A unit, currency or month name is a data edit, not a code edit.
+7. **One dependency so far.** `golang.org/x/text` for NFC. A new dependency must earn its place in `go.mod`.
+
+## Build / test / verify
 
 ```bash
-pip install -e ".[test]"                    # install
-python -m pytest -q                         # tests (no GPU, no model download)
-ruff check app tests                        # lint
-ruff format app tests                       # format
-./scripts/smoke.sh http://127.0.0.1:8880    # live smoke test against a running server
+go build ./... && go vet ./... && go test ./...
+go test -race ./...   # before finishing engine or API changes
 ```
 
-## Non-negotiables
+## Where to find things
 
-- **Never import torch at module level.** `tests/` must run without the model
-  stack installed; import torch inside the function that needs it.
-- **Errors go through `APIError`**, never FastAPI's default `{"detail": ...}`.
-  OpenAI SDKs and GPUStack read `error.message` / `error.type` / `error.code`.
-- **`Settings` is frozen.** Add a field, then wire it in `Settings.from_env()`
-  and `app/cli.py`; never mutate an instance.
-- **One model, many voicepacks.** `VoiceRuntime` shares `self._model`. Never
-  construct a second `KokoroVietnamese` per voice — that is 14 copies of the
-  network in memory.
-- **Text normalization is Vietnamese-specific and order-sensitive.** Read
-  `.agents/rules/text-normalization.md` before touching it.
-- **No abbreviation dictionary.** Vietnamese abbreviations are an open set;
-  only closed sets (the alphabet, the number grammar) are handled, and by rule.
-- **Word tables are data, not code.** `app/text/data/*.tsv` is copied verbatim
-  from NeMo-text-processing (Apache-2.0). Add a unit or month by editing the
-  TSV; put project-specific choices in code, as `_FILLER` and `_KM` do.
-- Line length 88; ruff `E,F,W,I,UP,B,C4,SIM,RUF`. Public functions get type
-  hints and every module starts with `from __future__ import annotations`.
+| Topic | File |
+|-------|------|
+| Always-on bootstrap + universal gates | `.agents/rules/core.md` |
+| Native output contract | `docs/rules/native-output.md` |
+| Frontend, chunk grouping, engine, cache, API | `docs/rules/tts.md` |
+| Go standards | `docs/rules/go-standards.md` |
+| `.agents/` index | `.agents/README.md` |
+| Agent profile | `.agents/agents/tts.md` |
+| Python original (semantics reference) | `../tts-kokoro/` main branch |
 
-## Where to look first
+## Keep in sync
 
-- Changing synthesis behaviour → `.agents/rules/engine-and-audio.md`
-- Changing request/response shape → `.agents/rules/api-contract.md`
-- Adding or fixing tests → `.agents/rules/testing.md`
-- Text, numbers, dates, units → `.agents/rules/text-normalization.md`
-- Images, CI, GPUStack → `.agents/rules/deploy.md`
+- Change a route, SSE event name or error envelope: update `docs/rules/tts.md` in the same change.
+- Change chunking, the gate or the cache key: update `docs/rules/tts.md`.
+- Add a rule or profile: update `.agents/README.md` and the pointer table above.
+
+## Acceptance requirements
+
+- Run `go build ./...`, `go vet ./...`, `go test ./...` before finishing; report the results.
+- A response-format change must keep the native output contract: prove it with a test that asserts the decoder's samples reach the client byte-for-byte.

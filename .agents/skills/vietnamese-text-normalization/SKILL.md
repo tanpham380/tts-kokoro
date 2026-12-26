@@ -1,6 +1,6 @@
 ---
 name: vietnamese-text-normalization
-description: "Use when improving Vietnamese text normalization for TTS: numbers, dates, times, currency, units, percentages, ranges, acronyms, or standalone letters. Covers the current hand-rolled implementation, its measured defects, and evaluated third-party alternatives with licenses."
+description: "Use when improving Vietnamese text normalization for TTS: numbers, dates, times, currency, units, percentages, ranges, acronyms, or standalone letters. Covers the current Go implementation, its measured defects, and evaluated third-party alternatives with licenses."
 ---
 
 # Vietnamese Text Normalization for TTS
@@ -8,60 +8,58 @@ description: "Use when improving Vietnamese text normalization for TTS: numbers,
 ## When to use
 
 - A number, date, price, time or unit is read incorrectly.
-- Adding a new abbreviation, currency or measurement.
+- Adding a new unit, month, or currency.
 - Deciding whether to keep the hand-rolled normalizer or adopt a library.
-- Reviewing a change to `normalize_vietnamese_text` in `app/engine.py`.
+- Reviewing a change to `Normalize` in `internal/text/text.go`.
+
+Read `docs/rules/text-normalization.md` for the pipeline order and the
+dot-is-thousands rule before changing anything.
 
 ## Current implementation
 
-`app/engine.py` holds four functions and two tables:
+`internal/text/` holds the pipeline and five modules:
 
 | Symbol | Purpose |
 |---|---|
-| `normalize_vietnamese_text` | Orchestrator, 5 ordered steps |
-| `convert_numbers_to_vietnamese_words` | Dates → decimals → integers |
-| `int_to_vietnamese_words` | Cardinal 0..999,999,999,999 |
-| `digits_to_vietnamese_words` | Digit-by-digit for leading-zero strings |
-| `VI_ABBREVIATIONS` | Ordered regex → replacement table |
-| `STANDALONE_LETTER_FIXES` | `\bY\b → i`, `\bB\b → bê`, … |
+| `Normalize` (`text.go`) | Orchestrator, ordered passes + language gate |
+| `ConvertNumbers` / `read_number_token` (`numbers.go`) | Grouped thousands, decimals, bare integers |
+| `ConvertDates` (`dates.go`) | Dates, times, weekdays, ranges |
+| `ConvertUnits` (`units.go`) | Currency, measurement, percentage |
+| `FixStandaloneLetters` / `SplitAcronymNumbers` (`letters.go`) | Standalone letters, acronym + digits |
+| `data.go` + `data/*.tsv` | Word tables copied from NeMo-text-processing (Apache-2.0) |
 
-Read `.agents/rules/text-normalization.md` for the pipeline order and the
-defect table before changing anything.
+Pipeline order (load-bearing): NFC → units → dates → acronym split → numbers
+→ standalone letters → whitespace collapse.
 
 ## Measured defects
 
-Run this to reproduce the baseline:
+The dominant historical failure was that `.` was treated as a decimal
+separator, so `1.234.567` became `một phẩy hai ba bốn...`. Vietnamese uses
+`.` for thousands and `,` for decimals. The Go port decides this in exactly
+one place, `read_number_token()`; every other caller must go through it.
+
+Second: the thousands-group filler. `1000001` must read
+`một triệu không trăm lẻ một`, not `một triệu một`. The project pins `lẻ`
+(northern) in code while the upstream TSV says `linh` (southern).
+
+Reproduce the baseline against the running normalizer:
 
 ```bash
-python -c "
-from app.engine import normalize_vietnamese_text as n
-for s in ['1.234.567','50.000đ','15:30','2024-2025','3-5%','COVID-19','1000001','thứ 4','10km/h','VND 100']:
-    print(repr(s), '->', repr(n(s)))
-"
+go test ./internal/text/ -run TestNormalize -v
 ```
-
-The dominant failure is that `.` is treated as a decimal separator, so
-`1.234.567` becomes `một phẩy hai ba bốn.năm trăm sáu mươi bảy`. Vietnamese
-uses `.` for thousands and `,` for decimals — the regex
-`\b(\d+)[.,](\d+)\b` cannot tell them apart without a lookahead for
-`\d{3}\b` groups.
-
-Second: `int_to_vietnamese_words` drops the `không trăm lẻ` filler above the
-thousands group, so `1000001` → `một triệu một` instead of
-`một triệu không trăm lẻ một`.
 
 ## Evaluated alternatives
 
 | Option | License | Verdict |
 |---|---|---|
-| [`vietnormalizer`](https://pypi.org/project/vietnormalizer/) | MIT | **Best fit.** Purpose-built for TTS. Handles `50.000đ`, `1.500.000`, `15:30`, `2024-2025`, `3-5%`, `120km/h`, `thứ 2`, phone numbers, acronyms, transliteration. ~0.6 ms/call, 17K dictionary entries. |
+| [`vietnormalizer`](https://pypi.org/project/vietnormalizer/) | MIT | **Best fit** if a library is ever adopted. Purpose-built for TTS. Handles `50.000đ`, `1.500.000`, `15:30`, `2024-2025`, `3-5%`, `120km/h`, `thứ 2`, phone numbers, acronyms. ~0.6 ms/call, 17K dictionary entries. Python-only, so adopting it means a sidecar or a port. |
 | [`num2words`](https://pypi.org/project/num2words/) | LGPL-2.1 | Has `lang_VI.py` but it is **not registered** in `CONVERTER_CLASSES` — `num2words(123, to='vi')` raises `NotImplementedError`. LGPL is also awkward for a bundled server. Skip. |
 | [`vinorm`](https://pypi.org/project/vinorm/) | "Free for non-commercial" | Non-commercial only. Cannot ship in an Apache-2.0 product. Skip. |
 | [`viphoneme`](https://pypi.org/project/viphoneme/) | AILAB, non-commercial | Same problem. Skip. |
-| [NeMo-text-processing](https://github.com/NVIDIA/NeMo-text-processing) `vi` grammar | Apache-2.0 | Has a `vi` TN grammar, but needs `pynini` (OpenFst) — a heavy native build for a container that currently has no C++ toolchain beyond `build-essential`. Only worth it if you also want the `en` grammar for mixed text. |
-| [`underthesea`](https://pypi.org/project/underthesea/) | Apache-2.0 | Full Vietnamese NLP toolkit; word segmentation and `text_normalize`. Much larger dependency than needed for TTS normalization. |
+| [NeMo-text-processing](https://github.com/NVIDIA/NeMo-text-processing) `vi` grammar | Apache-2.0 | The word tables are already vendored into `internal/text/data/`. The Python/FST grammar itself needs `pynini` (OpenFst), a heavy native build. Only worth it if you also want the `en` grammar for mixed text. |
+| [`underthesea`](https://pypi.org/project/underthesea/) | Apache-2.0 | Full Vietnamese NLP toolkit; word segmentation and `text_normalize`. Much larger dependency than needed. |
 
-### What `vietnormalizer` gets right that we do not
+### What `vietnormalizer` gets right that we must not regress
 
 ```
 50.000đ            -> năm mươi nghìn đồng
@@ -75,40 +73,37 @@ Giá 1.500.000 VND  -> giá một triệu năm trăm nghìn đồng
 ### What it gets wrong for us
 
 ```
-khoa Y        -> khoa y      (we need "i" — upstream issue #4)
+khoa Y        -> khoa y      (we need "i")
 vitamin C     -> vi-ta-min c (we need "xê")
-3.14          -> ba.mười bốn (broken decimal — it assumes dot = thousands)
+3.14          -> ba.mười bốn (broken decimal: it assumes dot = thousands)
 100k          -> 100k        (we expand to "một trăm nghìn")
-TP.HCM        -> tê pê.hát xê em (we expand to "Thành phố Hồ Chí Minh")
+TP.HCM        -> tê pê.hát xê em (we leave it to the caller; no abbreviation dictionary)
 ```
 
 It also lowercases the whole string, which destroys proper-noun cues.
 
 ## Recommended approach
 
-Do **not** swap wholesale. Adopt in layers:
+Do **not** swap wholesale. The Go port already took the right shape:
 
-1. **Extract** the normalizer into `app/text/` (see the rules file for the
-   layout) so it can be tested and replaced per-concern.
-2. **Borrow the number/date/currency/time logic** from `vietnormalizer` — that
-   is where it is strongest and where we are weakest. Either depend on it
-   behind a `Settings` flag, or port the rules with attribution (MIT permits
-   this; keep the notice).
-3. **Keep our own** `VI_ABBREVIATIONS` and `STANDALONE_LETTER_FIXES` — they
-   encode project-specific decisions (`TP.HCM`, `Y → i`, `C → xê`) that no
-   general library makes.
-4. **Add a golden-file test** with a corpus of real sentences and their
-   expected spoken form, so a library swap is measurable rather than vibes.
+1. **Keep the hand-rolled pipeline** in `internal/text/`; it is pure stdlib
+   plus `golang.org/x/text` and runs in the synthesis hot path.
+2. **Borrow the number/date/currency logic** from `vietnormalizer` when a
+   case is missing: MIT permits a port with attribution; keep the notice.
+3. **Keep project-specific choices in code**, never in the TSVs: the `lẻ`
+   filler, the `km` spelling, the standalone-letter names.
+4. **Grow the golden-file test** in `internal/text/` with every fixed case and
+   its neighbouring negative case, so a library swap is measurable rather than
+   vibes.
 
 ## Verification
 
 ```bash
-python -m pytest tests/test_engine.py -q -k normalize
-python -c "
-from app.engine import normalize_vietnamese_text as n
-print(n('Giá 1.500.000 VND, giảm 3-5% từ 15:30 ngày 25/12/2024'))
-"
+go test ./internal/text/ -run TestNormalize
 ```
 
-Expected after a correct fix:
-`Giá một triệu năm trăm nghìn đồng, giảm ba đến năm phần trăm từ mười lăm giờ ba mươi phút ngày hai mươi lăm tháng mười hai năm hai nghìn không trăm hai mươi tư`
+Expected after a correct fix, for example:
+`Giá 1.500.000 VND, giảm 3-5% từ 15:30 ngày 25/12/2024` →
+`Giá một triệu năm trăm nghìn đồng, giảm ba đến năm phần trăm từ mười lăm giờ
+ba mươi phút ngày hai mươi lăm tháng mười hai năm hai nghìn không trăm hai
+mươi tư`.
