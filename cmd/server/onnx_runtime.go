@@ -16,10 +16,11 @@
 //     .pt is a zip; the tensor data is the largest entry, read as float32 LE
 //     and reshaped to [rows, 256]. A one-off conversion to raw float32 LE is
 //     an acceptable alternative if the zip walk ever proves fragile.
-//   - the phonemizer is sea-g2p, the engine the upstream vig2p wrapper and
-//     VieNeu-TTS use: newONNX wires SeaG2pPhonemizer on the sea_g2p.bin
-//     dictionary, so Vietnamese text keeps English code-switching. The
-//     IPA-to-model rewrite is the SeaG2pAdapter data table.
+//   - the phonemizer is pure Go: inference.Vig2pPhonemizer applies the vig2p
+//     syllable rules and the data/en_ipa.tsv dictionary, so no cgo and no
+//     sea_g2p.bin are needed for G2P.
+//   - the normalizer is sea_g2p_normalize (internal/text, onnx tag): the
+//     server opens sea_g2p.bin from the model directory once at startup.
 package main
 
 import (
@@ -35,37 +36,30 @@ import (
 	"strings"
 
 	"github.com/tanpham380/tts-kokoro/internal/inference"
+	"github.com/tanpham380/tts-kokoro/internal/text"
 	ort "github.com/yalue/onnxruntime_go"
 )
 
 // newONNX loads the model from modelPath and returns the decoder and its
-// phonemizer. The phonemizer is sea-g2p, the engine the upstream vig2p wrapper
-// and VieNeu-TTS use, so Vietnamese text is phonemized with English
-// code-switching. The dictionary is sea_g2p.bin, from SEA_G2P_DICT or the
-// model directory.
+// phonemizer. The phonemizer is pure Go (vig2p rules plus the English
+// dictionary), and the normalizer dictionary sea_g2p.bin is opened from the
+// model directory or SEA_G2P_DICT.
 func newONNX(modelPath string) (inference.Decoder, inference.Phonemizer, error) {
 	backend, err := loadBackend(modelPath)
 	if err != nil {
 		return nil, nil, err
 	}
-	phonemizer, err := loadPhonemizer(modelPath)
-	if err != nil {
-		return nil, nil, err
-	}
-	return backend, phonemizer, nil
-}
-
-// loadPhonemizer opens the sea-g2p dictionary. SEA_G2P_DICT wins; otherwise the
-// dictionary is expected beside the model files.
-func loadPhonemizer(modelPath string) (inference.Phonemizer, error) {
 	dict := os.Getenv("SEA_G2P_DICT")
 	if dict == "" {
 		dict = filepath.Join(modelPath, "sea_g2p.bin")
 	}
 	if _, err := os.Stat(dict); err != nil {
-		return nil, fmt.Errorf("sea-g2p dictionary not found at %s; set SEA_G2P_DICT to the sea_g2p.bin path", dict)
+		return nil, nil, fmt.Errorf("sea-g2p dictionary not found at %s; set SEA_G2P_DICT to the sea_g2p.bin path", dict)
 	}
-	return inference.NewSeaG2pPhonemizer(dict)
+	if err := text.SetDict(dict); err != nil {
+		return nil, nil, err
+	}
+	return backend, inference.NewVig2pPhonemizer(), nil
 }
 
 func loadBackend(modelPath string) (*inference.ONNXBackend, error) {

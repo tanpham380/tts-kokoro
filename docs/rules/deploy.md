@@ -11,8 +11,10 @@ Both are two-stage: the builder compiles `cmd/server` with `CGO_ENABLED=0`, so
 the binary is static and runs on any amd64 host. The runtime stage adds
 `ffmpeg` (lossy codecs: mp3, opus, aac), `curl` (healthcheck) and
 `ca-certificates`. The server runs with `BACKEND=fake` until the real ONNX
-backend lands behind the `onnx` tag; that build adds onnxruntime, the sea-g2p
-shared library and the `sea_g2p.bin` dictionary.
+backend lands behind the `onnx` tag; that build adds onnxruntime and the
+prebuilt sea-g2p shared library and header downloaded from the
+`pnnbao97/sea-g2p` GitHub release (no Rust toolchain), plus the
+`sea_g2p.bin` dictionary mounted with the model.
 
 - Keep `GO_VERSION` in step between the two Dockerfiles and the Go version in
   `.github/workflows/docker.yml`.

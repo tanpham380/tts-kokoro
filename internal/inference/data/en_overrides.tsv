@@ -1,0 +1,11 @@
+# Override dictionary for tech and brand words the official us_gold list
+# does not carry. One word per line: word<TAB>ipa, IPA in the Kokoro 178
+# vocabulary. Overrides win over us_gold. Source: standard American IPA.
+iphone	aɪfoʊn
+ipad	aɪpæd
+chatgpt	tʃæt dʒiː piː tiː
+shopee	ʃoʊpiː
+tiktok	tɪktɑːk
+facebook	feɪsbʊk
+youtube	jutuːb
+gmail	dʒiː meɪl

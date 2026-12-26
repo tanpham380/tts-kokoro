@@ -13,7 +13,8 @@ Adopt a vLLM-shaped scheduler over the existing chunk queue, a pre-allocated
 sample pool, and a phoneme-keyed chunk cache. Keep `inference.Decoder` one
 phoneme sequence per launch until a real ONNX backend proves batched launches
 pay off. The scheduler and chunk plan have landed; the real backend's I/O
-contract is built and tested; the phonemizer is sea-g2p through cgo.
+contract is built and tested; the phonemizer is pure Go vig2p and sea-g2p
+only normalizes.
 
 ## The model's exact I/O contract
 
@@ -65,16 +66,18 @@ Voicepacks are `[512, 1, 256]` float32, 14 files under `voicepacks/`, about
   0.25-4.0 and the model accepts any positive speed; `internal/voices` already
   maps unknown names.
 
-## Phonemizer: sea-g2p, not a G2P port
+## Phonemizer: pure Go vig2p, sea-g2p only for normalization
 
-The upstream vig2p wrapper and VieNeu-TTS phonemize through sea-g2p, a Rust
-core with a C ABI, so Vietnamese text keeps English code-switching. The Go
-backend calls that same core through cgo behind the `onnx` tag
-(`SeaG2pPhonemizer`), on the `sea_g2p.bin` dictionary. The IPA-to-model rewrite
-is the `SeaG2pAdapter` data table, pending verification against the model's
-config.json vocab; the decoder's vocab filter drops the rest. A pure Go port
-was rejected: the engine is large and actively maintained, and a second copy
-drifts. espeak-ng (`EspeakPhonemizer`) stays as the single-language fallback.
+The phonemizer is pure Go (`internal/inference/vig2p.go`, no build tag). It
+never calls `sea_g2p_phonemize`: Vietnamese words go through the vig2p
+syllable rules and English words through the official Kokoro dictionary
+(`data/us_gold.json.gz`, hexgrad/misaki, Apache-2.0) plus a small override
+file. Every emitted symbol is in the model's 178-token vocab, so the
+decoder's vocab filter drops nothing. sea-g2p stays only on the normalize
+side (`internal/text/normalize_onnx.go`, behind the `onnx` tag), where its
+17-stage Rust pipeline rewrites numbers, dates and units and tags English
+words with `<en>...</en>`. espeak-ng (`EspeakPhonemizer`) stays as the
+single-language fallback.
 
 ## Measure before optimizing
 
@@ -98,8 +101,9 @@ drifts. espeak-ng (`EspeakPhonemizer`) stays as the single-language fallback.
 3. Sample pool with free list. (Built and tested; wire after measurement 1.)
 4. Chunk cache composing with the encoded-audio cache. (Built and tested;
    wire after measurement 5.)
-5. Verify the `SeaG2pAdapter` table against the model's config.json vocab, then
-   measure audio quality against the upstream vig2p output.
+5. Verify the pure-Go `vig2p` output against the model's config.json vocab
+   (the test suite pins `dropped_phonemes == 0`), then measure audio quality
+   against the upstream vig2p output.
 6. Scheduler changes the measurements force (budget admission, prefetch).
 
 Each step ships with the fake backend green and its own test.
