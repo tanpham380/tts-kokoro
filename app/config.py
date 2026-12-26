@@ -86,12 +86,6 @@ class Settings:
     default_voice: str = DEFAULT_VOICE
     #: Default pace. A request's ``speed`` wins over this.
     speed: float = 1.0
-    #: Crossfade applied where two sentence chunks are joined, in milliseconds.
-    #: 0 concatenates them with an audible seam.
-    crossfade_ms: int = 50
-    #: Optional peak limiter applied to batched output. ``None`` disables it;
-    #: streaming responses never apply it because the peak is not yet known.
-    normalize_peak: float | None = None
     #: Reject longer inputs instead of holding the GPU for minutes.
     max_text_chars: int = 20000
 
@@ -161,8 +155,6 @@ class Settings:
             warmup=_flag("WARMUP", True),
             default_voice=_get("DEFAULT_VOICE", DEFAULT_VOICE),
             speed=_maybe_float("SPEED", 1.0) or 1.0,
-            crossfade_ms=_maybe_int("CROSSFADE_MS", 50) or 0,
-            normalize_peak=_maybe_float("NORMALIZE_PEAK"),
             max_text_chars=_maybe_int("MAX_TEXT_CHARS", 20000) or 0,
             max_concurrency=_maybe_int("MAX_CONCURRENCY", 1) or 1,
             max_queue=_maybe_int("MAX_QUEUE", 256) or 0,

@@ -32,7 +32,7 @@ from typing import Any
 
 import numpy as np
 
-from .audio import concat, crossfade
+from .audio import concat
 from .cache import AudioCache, CacheKey
 from .config import DEFAULT_SAMPLE_RATE, Settings
 from .schemas import APIError
@@ -49,6 +49,11 @@ logger = logging.getLogger("tts_kokoro.engine")
 #: Longest phoneme sequence the decoder accepts. Upstream raises above this, so
 #: a sentence longer than the limit is split further rather than rejected.
 MAX_PHONEMES = 510
+
+#: Sentence chunks are grouped up to this many phonemes before one decoder
+#: launch, the Kokoro-FastAPI budget (175-250 tokens). Longer chunks risk the
+#: "rushed speech" its README warns about at the 510-phoneme decoder limit.
+CHUNK_TARGET_PHONEMES = 200
 
 #: Boundaries a too-long chunk is cut at, longest pause first.
 _CLAUSE_BREAKS = (";", ",", ":", "—", "-", " ")
@@ -88,23 +93,51 @@ class VoiceRuntime:
         speed: float,
         language: str = "vi",
     ) -> Iterator[np.ndarray]:
-        """Yield one array per sentence, in order."""
+        """Yield one array per decoded chunk, in order.
+
+        The first sentence decodes alone so first-audio latency stays at one
+        decoder launch. Later sentences are grouped up to
+        ``CHUNK_TARGET_PHONEMES`` phonemes and decoded together: fewer launches
+        and fewer joins than one launch per sentence.
+        """
         from kokoro_vietnamese import phonemize, split_text
 
         # ``normalize`` already handles the non-Vietnamese case (NFC + whitespace).
         clean_text = normalize(text, language)
 
-        for text_chunk in split_text(clean_text):
-            for piece in _fit_phonemes(text_chunk):
-                phonemes = phonemize(piece)
-                if not phonemes:
-                    continue
-                if len(phonemes) > MAX_PHONEMES:
-                    raise EngineError(
-                        f"phoneme sequence of {len(phonemes)} exceeds the "
-                        f"decoder limit of {MAX_PHONEMES}"
-                    )
-                yield self.decode(phonemes, speed)
+        pending: list[str] = []
+        pending_phonemes = 0
+        first = True
+        for sentence in split_text(clean_text):
+            count = len(phonemize(sentence))
+            if first:
+                # The first sentence decodes alone: first-audio latency stays
+                # at one decoder launch.
+                yield from self._decode([sentence], speed)
+                first = False
+                continue
+            if pending and pending_phonemes + count > CHUNK_TARGET_PHONEMES:
+                yield from self._decode(pending, speed)
+                pending, pending_phonemes = [], 0
+            pending.append(sentence)
+            pending_phonemes += count
+        if pending:
+            yield from self._decode(pending, speed)
+
+    def _decode(self, texts: list[str], speed: float) -> Iterator[np.ndarray]:
+        """Phonemize and decode one grouped chunk."""
+        from kokoro_vietnamese import phonemize
+
+        for piece in _fit_phonemes(" ".join(texts)):
+            phonemes = phonemize(piece)
+            if not phonemes:
+                continue
+            if len(phonemes) > MAX_PHONEMES:
+                raise EngineError(
+                    f"phoneme sequence of {len(phonemes)} exceeds the "
+                    f"decoder limit of {MAX_PHONEMES}"
+                )
+            yield self.decode(phonemes, speed)
 
 
 def _fit_phonemes(text_chunk: str, depth: int = 0) -> list[str]:
@@ -454,8 +487,6 @@ class TTSEngine:
         *,
         voice: str | None = None,
         speed: float | None = None,
-        crossfade_ms: int | None = None,
-        volume_multiplier: float = 1.0,
         language: str | None = "vi",
         task_type: str | None = None,
         instructions: str | None = None,
@@ -463,14 +494,12 @@ class TTSEngine:
         use_speaker_embedding_only: bool | None = None,
     ) -> np.ndarray:
         """Synthesize ``text`` into one float32 mono array."""
-        audio = concat(
+        return concat(
             list(
                 self.stream(
                     text,
                     voice=voice,
                     speed=speed,
-                    crossfade_ms=crossfade_ms,
-                    volume_multiplier=volume_multiplier,
                     language=language,
                     task_type=task_type,
                     instructions=instructions,
@@ -480,33 +509,24 @@ class TTSEngine:
             )
         )
 
-        # Only possible here: a stream has to start before its peak is known.
-        peak = self.settings.normalize_peak
-        if peak and peak > 0 and audio.size:
-            loudest = float(np.max(np.abs(audio)))
-            if loudest > peak:
-                audio = (audio * (peak / loudest)).astype(np.float32, copy=False)
-        return audio
-
     def stream(
         self,
         text: str,
         *,
         voice: str | None = None,
         speed: float | None = None,
-        crossfade_ms: int | None = None,
-        volume_multiplier: float = 1.0,
         language: str | None = "vi",
         task_type: str | None = None,
         instructions: str | None = None,
         reference_audio: str | None = None,
         use_speaker_embedding_only: bool | None = None,
     ) -> Iterator[np.ndarray]:
-        """Yield audio sentence by sentence, crossfading the joins.
+        """Yield the model's audio chunk by chunk, joined as they come.
 
-        The trailing ``fade`` samples of each chunk are held back so the
-        crossfade can be applied once the next chunk exists. That is what makes
-        streamed audio join as seamlessly as the batched path.
+        Chunks are the model's native output: no crossfade, no gain, no peak
+        normalization. Sentences are grouped before decoding (see
+        :meth:`VoiceRuntime.sentences`), so a join happens per group, not per
+        sentence.
         """
         self._require_loaded()
         try:
@@ -527,8 +547,6 @@ class TTSEngine:
 
         runtime = self._runtime_for(resolved)
         pace = float(speed if speed is not None else self.settings.speed)
-        fade = self.settings.crossfade_ms if crossfade_ms is None else crossfade_ms
-        fade_samples = max(0, round(self.sample_rate * fade / 1000))
 
         self._acquire()
         started = time.perf_counter()
@@ -540,7 +558,6 @@ class TTSEngine:
         timeout = self.settings.synthesis_timeout
         deadline = started + timeout if timeout and timeout > 0 else None
         try:
-            held: np.ndarray | None = None
             lang = language or "vi"
             for chunk in runtime.sentences(text, pace, language=lang):
                 if deadline is not None and time.perf_counter() > deadline:
@@ -550,20 +567,8 @@ class TTSEngine:
                         code="synthesis_timeout",
                         retry_after=self._retry_hint(),
                     )
-                if volume_multiplier != 1.0:
-                    chunk = (chunk * float(volume_multiplier)).astype(np.float32)
-                if held is not None:
-                    chunk = crossfade(held, chunk, fade_samples)
                 produced += chunk.size
-
-                if fade_samples and chunk.size > fade_samples:
-                    yield chunk[:-fade_samples]
-                    held = chunk[-fade_samples:]
-                else:
-                    yield chunk
-                    held = None
-            if held is not None and held.size:
-                yield held
+                yield chunk
             failed = False
         finally:
             self._release(produced, time.perf_counter() - started, failed=failed)
@@ -667,8 +672,6 @@ class TTSEngine:
             "default_voice": self.default_voice,
             "voices_loaded": sorted(self._voices),
             "voices_available": len(VOICES),
-            "crossfade_ms": self.settings.crossfade_ms,
-            "normalize_peak": self.settings.normalize_peak,
             "max_text_chars": self.settings.max_text_chars,
             "max_concurrency": self.settings.max_concurrency,
             "max_queue": self.settings.max_queue,

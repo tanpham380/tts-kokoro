@@ -109,7 +109,6 @@ class SpeechRequest(BaseModel):
     stream_format: Literal["sse", "audio"] | None = Field(default=None)
     stream: bool | None = Field(default=None)
     enable_streaming: bool | None = Field(default=None, description="GPUStack alias for stream")
-    volume_multiplier: float = Field(default=1.0)
 
     # --- GPUStack Advanced Parameters ---
     task_type: str | None = Field(
@@ -200,13 +199,6 @@ class SpeechRequest(BaseModel):
     def _speed_in_range(cls, value: float) -> float:
         if not 0.25 <= value <= 4.0:
             raise ValueError("speed must be between 0.25 and 4.0")
-        return value
-
-    @field_validator("volume_multiplier")
-    @classmethod
-    def _volume_positive(cls, value: float) -> float:
-        if value <= 0:
-            raise ValueError("volume_multiplier must be positive")
         return value
 
     @field_validator("response_format")

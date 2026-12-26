@@ -209,20 +209,6 @@ def duration_seconds(samples: np.ndarray, sample_rate: int) -> float:
         return 0.0
     return float(len(samples)) / float(sample_rate)
 
-def crossfade(a: np.ndarray, b: np.ndarray, fade_samples: int) -> np.ndarray:
-    """Overlap the tail of ``a`` with the head of ``b`` over ``fade_samples``.
-
-    A linear ramp is enough here: adjacent chunks are the same speaker reading
-    consecutive sentences, so there is no pitch or phase to preserve and the
-    ramp's mild comb filtering is inaudible at speech bandwidth.
-    """
-    if fade_samples <= 0 or a.size == 0 or b.size == 0:
-        return np.concatenate((a, b))
-    fade = min(fade_samples, a.size, b.size)
-    ramp = np.linspace(0.0, 1.0, fade, dtype=np.float32)
-    overlap = a[-fade:] * (1.0 - ramp) + b[:fade] * ramp
-    return np.concatenate((a[:-fade], overlap, b[fade:]))
-
 def base64_chunk(data: bytes) -> str:
     """Base64 for an SSE ``speech.audio.delta`` payload."""
     return base64.b64encode(data).decode("ascii")

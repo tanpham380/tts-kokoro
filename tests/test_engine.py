@@ -26,6 +26,12 @@ class FakeVoicepack:
 
 
 
+    def __getitem__(self, index):
+
+        return None
+
+
+
 
 
 class FakeModel:
@@ -357,3 +363,77 @@ def test_normalize_numbers_and_dates():
     assert normalize_vietnamese_text("100k") == "một trăm nghìn"
 
 
+def _stub_kokoro(monkeypatch, sentences, phonemes_per_sentence=10):
+    """Replace kokoro_vietnamese and torch with trivial stand-ins."""
+    import sys
+    from types import ModuleType
+
+    kokoro = ModuleType("kokoro_vietnamese")
+    kokoro.phonemize = lambda text: "x" * (phonemes_per_sentence * len(text.split()))  # type: ignore[attr-defined]
+    kokoro.split_text = lambda text: list(sentences)  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "kokoro_vietnamese", kokoro)
+
+    class _NoGrad:
+        def __enter__(self):
+            return None
+
+        def __exit__(self, *exc):
+            return False
+
+    torch = ModuleType("torch")
+    torch.no_grad = _NoGrad  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "torch", torch)
+
+
+def test_sentences_first_sentence_decodes_alone(monkeypatch):
+    _stub_kokoro(monkeypatch, ["alpha", "beta", "gamma", "delta", "epsilon"])
+
+    rt = _make_runtime("v")
+    launches: list[int] = []
+
+    def spy(phonemes, speed):
+        launches.append(len(phonemes))
+        return np.ones(2400, dtype=np.float32)
+
+    rt.decode = spy
+    chunks = list(rt.sentences("hello world", 1.0))
+
+    # First sentence alone, the remaining four grouped into one chunk.
+    assert launches == [10, 40]
+    assert len(chunks) == 2
+
+
+def test_sentences_groups_up_to_the_chunk_target(monkeypatch):
+    _stub_kokoro(monkeypatch, [f"sentence {i}" for i in range(29)])
+
+    rt = _make_runtime("v")
+    launches: list[int] = []
+
+    def spy(phonemes, speed):
+        launches.append(len(phonemes))
+        return np.ones(2400, dtype=np.float32)
+
+    rt.decode = spy
+    chunks = list(rt.sentences("long text", 1.0))
+
+    # Each sentence is two words = 20 phonemes. First sentence alone, then
+    # groups of 10 sentences (200 phonemes each), then the remaining 8.
+    assert launches == [20, 200, 200, 160]
+    assert len(chunks) == 4
+
+
+def test_sentences_single_sentence_one_launch(monkeypatch):
+    _stub_kokoro(monkeypatch, ["only one"])
+
+    rt = _make_runtime("v")
+    launches: list[int] = []
+
+    def spy(phonemes, speed):
+        launches.append(len(phonemes))
+        return np.ones(2400, dtype=np.float32)
+
+    rt.decode = spy
+    chunks = list(rt.sentences("solo", 1.0))
+
+    assert launches == [20]
+    assert len(chunks) == 1

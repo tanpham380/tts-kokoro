@@ -1,7 +1,7 @@
 ---
 trigger: glob
 globs: "app/engine.py, app/audio.py, app/cache.py"
-description: "Synthesis engine, voice runtime, phoneme fitting, scheduler, timeout, audio cache, crossfade and audio encoding rules."
+description: "Synthesis engine, voice runtime, phoneme fitting, scheduler, timeout, audio cache, chunk grouping and audio encoding rules."
 ---
 
 # Engine & Audio Rules
@@ -49,19 +49,24 @@ description: "Synthesis engine, voice runtime, phoneme fitting, scheduler, timeo
 - `_fit_phonemes` calls `phonemize()` on every recursion level, so a long
   paragraph is phonemized O(n log n) times. If you touch it, measure before and
   after — this is the main CPU cost on the streaming path.
+- `VoiceRuntime.sentences()` groups sentences into chunks of up to
+  `CHUNK_TARGET_PHONEMES` (200) phonemes before one decoder launch, the
+  Kokoro-FastAPI budget. The first sentence always decodes alone so
+  first-audio latency stays at one launch. `_fit_phonemes` still splits any
+  group that exceeds the limit.
 - A chunk that still exceeds the limit after splitting raises `EngineError`,
   which surfaces as HTTP 503. Do not silently truncate audio.
 
 ## Streaming contract
 
-`TTSEngine.stream()` holds back the trailing `fade_samples` of each chunk so
-the next chunk can be crossfaded into it, then flushes the remainder after the
-loop. Consequences:
+`TTSEngine.stream()` yields each decoded chunk as it arrives and concatenates
+them with plain `concat`. The model's audio is the response: no crossfade, no
+gain, no peak filtering. Consequences:
 
-- The first byte is delayed by one sentence. That is intentional.
-- `synthesize()` is `concat(list(stream(...)))` plus the optional peak limiter.
-  The limiter **cannot** run on the streaming path because the peak is not
-  known until the end — do not try to add it there.
+- The first sentence decodes alone so first-audio latency is one decoder
+  launch; later sentences are grouped up to `CHUNK_TARGET_PHONEMES` phonemes
+  (see the phoneme budget below).
+- `synthesize()` is `concat(list(stream(...)))` with no extra filtering.
 
 ## Audio encoding
 
@@ -71,9 +76,6 @@ loop. Consequences:
   sample into an audible click.
 - Streaming forces `wav`/`pcm` because per-chunk `ffmpeg` invocations reset the
   encoder and produce seams. Keep that guard in `app/server.py`.
-- `crossfade()` is a linear fade over `fade_samples`. `crossfade_ms=0` means
-  concatenate with an audible seam — that is a supported configuration, not a
-  bug.
 
 ## Metrics
 

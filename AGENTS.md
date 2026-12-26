@@ -10,7 +10,7 @@ package (Kokoro-82M / StyleTTS 2) and is deployed as a GPUStack custom backend.
 | `app/engine.py` | Model load, voice runtimes, phoneme fitting, scheduler, timeout, metrics |
 | `app/text/` | Vietnamese normalization: numbers, dates, units, letters, vendored word tables |
 | `app/cache.py` | Bounded LRU audio cache |
-| `app/audio.py` | float32 → mp3/wav/flac/opus/aac/pcm, crossfade, concat |
+| `app/audio.py` | float32 → mp3/wav/flac/opus/aac/pcm, concat |
 | `app/server.py` | FastAPI app, `/v1/audio/speech`, streaming, probes, request id |
 | `app/schemas.py` | Pydantic request models + the `APIError` envelope |
 | `app/voices.py` | 14 voicepacks, OpenAI aliases, `resolve()` |

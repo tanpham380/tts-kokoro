@@ -4,8 +4,7 @@ Endpoints
 ---------
 ``POST /v1/audio/speech``
     The OpenAI TTS endpoint. Returns binary audio by default; streams when
-    ``stream_format`` is ``sse`` or ``audio``. Supports voice, speed and
-    volume control.
+    ``stream_format`` is ``sse`` or ``audio``. Supports voice and speed.
 ``GET  /v1/models``
     Model listing in OpenAI format so clients that query models first succeed.
 ``GET  /v1/voices``
@@ -365,8 +364,6 @@ async def create_speech(
         ``audio`` streams raw bytes. Returns the full response when omitted.
     stream:
         Standard OpenAI boolean flag. When true, defaults to raw audio streaming.
-    volume_multiplier:
-        Output gain, 0.1 to 2.0 (default 1.0).
     """
     _check_model(req.model)
     req.check_limits(settings)
@@ -431,7 +428,6 @@ async def create_speech(
                 voice=req.voice,
                 speed=req.speed,
                 fmt=fmt,
-                volume_multiplier=req.volume_multiplier,
                 prefix=suffix,
                 language=req.language,
                 task_type=req.task_type,
@@ -454,7 +450,6 @@ async def create_speech(
                 voice=req.voice,
                 speed=req.speed,
                 fmt=fmt,
-                volume_multiplier=req.volume_multiplier,
                 prefix=suffix,
                 language=req.language,
                 task_type=req.task_type,
@@ -495,7 +490,6 @@ async def create_speech(
             req.input,
             voice=req.voice,
             speed=req.speed,
-            volume_multiplier=req.volume_multiplier,
             language=req.language,
             task_type=req.task_type,
             instructions=req.instructions,
@@ -533,7 +527,6 @@ async def _stream_sse(
     voice: str | None,
     speed: float | None,
     fmt: str,
-    volume_multiplier: float,
     prefix: bytes,
     language: str | None = "vi",
     task_type: str | None = None,
@@ -554,7 +547,6 @@ async def _stream_sse(
             voice=voice,
             speed=speed,
             fmt=fmt,
-            volume_multiplier=volume_multiplier,
             language=language,
             task_type=task_type,
             instructions=instructions,
@@ -580,7 +572,6 @@ async def _stream_audio(
     voice: str | None,
     speed: float | None,
     fmt: str,
-    volume_multiplier: float,
     prefix: bytes,
     language: str | None = "vi",
     task_type: str | None = None,
@@ -596,7 +587,6 @@ async def _stream_audio(
             voice=voice,
             speed=speed,
             fmt=fmt,
-            volume_multiplier=volume_multiplier,
             language=language,
             task_type=task_type,
             instructions=instructions,
@@ -616,7 +606,6 @@ async def _threaded_stream(
     voice: str | None,
     speed: float | None,
     fmt: str,
-    volume_multiplier: float,
     language: str | None = "vi",
     task_type: str | None = None,
     instructions: str | None = None,
@@ -635,7 +624,6 @@ async def _threaded_stream(
                 text,
                 voice=voice,
                 speed=speed,
-                volume_multiplier=volume_multiplier,
                 language=language,
                 task_type=task_type,
                 instructions=instructions,

@@ -30,9 +30,7 @@ def test_settings_defaults():
 
     assert s.speed == 1.0
 
-    assert s.crossfade_ms == 50
 
-    assert s.normalize_peak is None
 
     assert s.max_concurrency == 1
 
@@ -150,7 +148,6 @@ def test_settings_from_env(monkeypatch):
 
     monkeypatch.setenv("WARMUP", "false")
 
-    monkeypatch.setenv("NORMALIZE_PEAK", "0.9")
 
     monkeypatch.setenv("MAX_TEXT_CHARS", "5000")
 
@@ -176,7 +173,6 @@ def test_settings_from_env(monkeypatch):
 
     assert s.warmup is False
 
-    assert s.normalize_peak == pytest.approx(0.9)
 
     assert s.max_text_chars == 5000
 

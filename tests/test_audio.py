@@ -11,7 +11,6 @@ from app.audio import (
     AudioError,
     base64_chunk,
     concat,
-    crossfade,
     duration_seconds,
     encode_stream_chunk,
     pcm16le_to_float32,
@@ -77,32 +76,6 @@ def test_base64_comes_back():
     assert base64_chunk(data) != data
 
 
-
-
-
-def test_crossfade_idempotent_for_zero_fade():
-
-    a = np.arange(100, dtype=np.float32)
-
-    b = np.arange(100, dtype=np.float32) + 100
-
-    merged = crossfade(a, b, 0)
-
-    assert np.array_equal(merged, np.concatenate((a, b)))
-
-
-
-
-
-def test_crossfade_blends_overlap():
-    a = np.ones(100, dtype=np.float32) * 0.0
-    b = np.ones(100, dtype=np.float32) * 2.0
-    merged = crossfade(a, b, 20)
-    assert merged.shape == (len(a) + len(b) - 20,)
-    # Overlap region samples transition smoothly from 0 to 2
-    overlap = merged[80:100]
-    assert np.all(overlap[1:-1] > 0.0) and np.all(overlap[1:-1] < 2.0)
-    assert np.all(np.diff(overlap) >= 0)
 
 
 

@@ -45,7 +45,7 @@ ruff check app tests && ruff format --check app tests
 ## Anti-patterns
 
 - Asserting on audio *content*. Assert on shape, dtype, length and the
-  crossfade seam instead.
+  concatenation seam instead.
 - Downloading a voicepack in a test. Use `tmp_path` and the local-directory
   resolution path.
 - Adding a test that needs `ffmpeg`. Guard it with `ffmpeg_available()` or

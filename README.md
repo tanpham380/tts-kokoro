@@ -86,7 +86,7 @@ Two streaming modes for different use cases:
 ### Production-Ready
 
 - **Shared Model Architecture** — Kokoro-82M backbone loaded once; voicepacks are lightweight vectors (~200KB) swapped at runtime
-- **Dynamic Crossfade** — 50ms linear crossfade at sentence boundaries eliminates clicks/pops
+- **Native Output** — audio is the model's own voice: plain concatenation of decoded chunks, no crossfade, gain, or peak filtering
 - **Text Normalization** — Vietnamese-aware regex normalizer handles standalone letters ("Y" -> /i/), abbreviations, units
 - **Scheduler & Queue** — concurrency slot manager with configurable queue, backpressure, and timeout
 - **Health Probes** — `/health`, `/ready`, `/live` for Kubernetes and GPUStack
@@ -311,7 +311,6 @@ const buffer = Buffer.from(await response.arrayBuffer());
 | `SYNTHESIS_TIMEOUT` | `300` | Max seconds one synthesis may run (0 disables) |
 | `CACHE_MAX_ENTRIES` | `256` | Audio cache entry cap (0 disables) |
 | `CACHE_MAX_BYTES` | `268435456` | Audio cache byte cap (0 disables) |
-| `CROSSFADE_MS` | `50` | Crossfade duration between sentences (ms) |
 | `SPEED` | `1.0` | Default synthesis speed |
 | `PORT` | `8880` | HTTP listen port |
 | `API_KEY` | `None` | Bearer token for API authentication |
@@ -391,7 +390,7 @@ The server includes a built-in web playground at `http://localhost:8880/` featur
 tts-kokoro/
 ├── app/
 │   ├── __init__.py         # Server version
-│   ├── audio.py            # PCM processing, encoding, crossfade, streaming
+│   ├── audio.py            # PCM processing, encoding, streaming
 │   ├── cli.py              # CLI entrypoint (GPUStack-compatible flags)
 │   ├── config.py           # Environment-driven Settings dataclass
 │   ├── engine.py           # VoiceRuntime, model lifecycle, synthesis pipeline
@@ -436,7 +435,7 @@ Client Request
     +----v-----+
     | VoiceRT   |  <- Shared KModel backbone
     | (app/engine|    Voicepack swap per request
-    |   .py)    |      Dynamic crossfade (50ms)
+    |   .py)    |      Chunked decode, native audio
     +----+-----+
          |
     +----v-----+
@@ -449,7 +448,7 @@ Client Request
 ### Key Design Decisions
 
 1. **Shared Model, Swappable Voicepacks** — The 82M-parameter backbone is loaded once. Each of the 14 voices is a ~200KB vector, swapped in microseconds.
-2. **Sentence Splitting with Crossfade** — Long input is split into sentences, decoded independently, and joined with a 50ms linear crossfade to eliminate clicks.
+2. **Sentence Splitting with Chunk Grouping** — Long input is split into sentences; the first sentence decodes alone for low first-audio latency, later sentences are grouped up to ~200 phonemes per decoder launch and joined with plain concatenation.
 3. **Vietnamese-Aware Normalization** — Before phonemization, standalone letters ("Y", "A", "O") are mapped to Vietnamese readings, abbreviations ("TP.HCM" -> "Thanh pho Ho Chi Minh") are expanded, and units are vocalized.
 4. **Concurrency Scheduling** — A slot manager controls parallel decodes, enforces queue limits, and returns HTTP 503 under overload.
 
