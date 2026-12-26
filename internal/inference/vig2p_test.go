@@ -238,10 +238,64 @@ func TestVig2pRealEnglishWords(t *testing.T) {
 	}
 }
 
+// noSwallowWords covers every hard Vietnamese rhyme: the ưi of gửi/ngửi, the
+// yêu/iêu of yếu/phiếu/chiều/nhiều/hiểu/tiêu, the ươi of người/mười/cười, the
+// uôi of buổi/cuối/muối, the ươu of rượu/hươu/cừu, the ưu of lưu/cứu, the oai
+// of ngoài/thoại/khoai, the oay of xoay, the uyê of chuyện/nguyên/tuyệt/khuyên,
+// the uya of khuya, the uyu of khuỷu, the ây of cây/máy/thấy/thây, the êu of
+// kêu/thêu, plus every coda (-m -n -ng -nh -p -t -c -ch) and every monophthong.
+// Each word must emit audio and the whitelist must not miss any of them.
+var noSwallowWords = []string{
+	"gửi", "ngửi", "yếu", "phiếu", "chiều", "nhiều", "hiểu", "tiêu",
+	"người", "mười", "cười", "buổi", "cuối", "muối", "tối", "nôi", "môi", "trôi", "cõi", "mọi",
+	"chuyện", "nguyên", "tuyệt", "khuyên", "rượu", "hươu", "cừu", "lưu", "cứu",
+	"ngoài", "thoại", "xoay", "khoai", "khuya", "khuỷu", "giữa", "mưa",
+	"cây", "máy", "thấy", "thây", "kêu", "thêu",
+	"sao", "xao", "teo", "theo", "mai", "tay", "mau", "tỏi", "lui", "tuy", "qua", "tia",
+	"kiệt", "yên", "hoa", "khoé", "cuốc", "đâu", "cấu",
+	"tam", "an", "ang", "anh", "cắp", "át", "ách", "khách",
+	"mạnh", "mệnh", "cách", "kếch", "giá", "má", "mạ", "ma", "mà", "mả", "mã",
+	"tường", "thường", "trước", "chước", "sinh", "xinh", "số", "xố", "giải", "dải", "gia", "da",
+	"đô", "mơ", "mân", "ắt", "kê", "kè", "to", "đội", "gì", "ví", "bì",
+}
+
+func TestVig2pNoSwallowedWords(t *testing.T) {
+	p := NewVig2pPhonemizer()
+	before := p.DroppedWords()
+	for _, w := range noSwallowWords {
+		got, err := p.Phonemize(w)
+		if err != nil {
+			t.Errorf("Phonemize(%q): %v", w, err)
+			continue
+		}
+		if got == "" {
+			t.Errorf("Phonemize(%q) empty: word swallowed", w)
+			continue
+		}
+		for _, r := range got {
+			if !vocab178set[r] {
+				t.Errorf("Phonemize(%q) = %q, out of vocab %q", w, got, r)
+			}
+		}
+	}
+	if after := p.DroppedWords(); after != before {
+		t.Errorf("lenient fallback used for %d word(s): the rhyme whitelist is incomplete", after-before)
+	}
+	// The whole list as one sentence must yield exactly one output token per
+	// input word: no word may collapse into its neighbour or vanish.
+	joined, err := p.Phonemize(strings.Join(noSwallowWords, " "))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := len(strings.Fields(joined)); got != len(noSwallowWords) {
+		t.Errorf("sentence produced %d tokens for %d words: %q", got, len(noSwallowWords), joined)
+	}
+}
+
 func TestVig2pAcronyms(t *testing.T) {
 	p := NewVig2pPhonemizer()
 	got, _ := p.Phonemize("API PDF GPU")
-	want := "eɪ piː aɪ piː diː ɛf dʒiː piː juː"
+	want := "A pi I pi di ɛf ʤi pi ju"
 	if got != want {
 		t.Errorf("Phonemize(%q) = %q, want %q", "API PDF GPU", got, want)
 	}

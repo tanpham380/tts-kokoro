@@ -7,25 +7,40 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"unicode"
 )
 
 // Vig2pPhonemizer is the pure-Go phonemizer for the Kokoro-Vietnamese model.
 // It never calls sea_g2p_phonemize and needs no cgo: Vietnamese words go
-// through the vig2p syllable rules below, English words through the static
-// dictionary in data/en_ipa.tsv, and text inside <en>...</en> tags (the
+// through the vig2p syllable rules below, English words through the official
+// Kokoro dictionary data/us_gold.json.gz plus the override file
+// data/en_overrides.tsv, and text inside <en>...</en> tags (the
 // sea_g2p_normalize output format) is routed to the dictionary as English.
 //
 // Every symbol it emits is in the model's 178-token vocabulary (config.json
 // n_token 178), so the decoder's vocab filter drops nothing: dropped_phonemes
-// stays 0. The rules keep the documented contrasts: t/th, tr/ch, s/x, d/gi/r,
-// and all six tones as → ↘ ↗ ↓ ʔ↗ ʔ↓.
+// stays 0. A word the rhyme whitelist cannot parse is never dropped: it goes
+// through the lenient rules and is counted in DroppedWords. The rules keep
+// the documented contrasts: t/th, tr/ch, s/x, d/gi/r, and all six tones as
+// → ↘ ↗ ↓ ʔ↗ ʔ↓.
 type Vig2pPhonemizer struct{}
 
 // NewVig2pPhonemizer returns the phonemizer. It holds no state.
 func NewVig2pPhonemizer() *Vig2pPhonemizer { return &Vig2pPhonemizer{} }
+
+// lenientWords counts words the strict rhyme whitelist could not parse and
+// that were emitted with the lenient rules instead. For real Vietnamese text
+// it stays 0: a nonzero count names a rhyme the whitelist is missing, so a
+// missing rhyme can never hide as a silently dropped word again.
+var lenientWords atomic.Int64
+
+// DroppedWords reports the lenient-fallback count. It implements
+// inference.WordDropCounter for the metrics layer.
+func (p *Vig2pPhonemizer) DroppedWords() int64 { return lenientWords.Load() }
 
 // Phonemize implements Phonemizer.
 func (p *Vig2pPhonemizer) Phonemize(text string) (string, error) {
@@ -183,11 +198,11 @@ var viVowels = map[rune]string{
 // viTones maps a tone-marked vowel to the model's tone mark. Ngang has no
 // mark.
 var viTones = map[rune]string{
-	'à': "↘", 'ằ': "↘", 'ầ': "↘", 'ề': "↘", 'ò': "↘", 'ồ': "↘", 'ờ': "↘", 'ù': "↘", 'ừ': "↘", 'ỳ': "↘",
-	'á': "↗", 'ắ': "↗", 'ấ': "↗", 'é': "↗", 'ế': "↗", 'ó': "↗", 'ố': "↗", 'ớ': "↗", 'ú': "↗", 'ứ': "↗", 'ý': "↗",
-	'ả': "↓", 'ẻ': "↓", 'ỉ': "↓", 'ỏ': "↓", 'ổ': "↓", 'ở': "↓", 'ỹ': "↓",
+	'à': "↘", 'ằ': "↘", 'ầ': "↘", 'ề': "↘", 'ì': "↘", 'ò': "↘", 'ồ': "↘", 'ờ': "↘", 'ù': "↘", 'ừ': "↘", 'ỳ': "↘",
+	'á': "↗", 'ắ': "↗", 'ấ': "↗", 'é': "↗", 'ế': "↗", 'í': "↗", 'ó': "↗", 'ố': "↗", 'ớ': "↗", 'ú': "↗", 'ứ': "↗", 'ý': "↗",
+	'ả': "↓", 'ẻ': "↓", 'ỉ': "↓", 'ỏ': "↓", 'ổ': "↓", 'ở': "↓", 'ỹ': "↓", 'ỷ': "↓", 'ẩ': "↓", 'ủ': "↓", 'ử': "↓",
 	'ã': "ʔ↗", 'ẽ': "ʔ↗", 'ĩ': "ʔ↗", 'õ': "ʔ↗", 'ỗ': "ʔ↗", 'ỡ': "ʔ↗", 'ũ': "ʔ↗", 'ữ': "ʔ↗",
-	'ạ': "ʔ↓", 'ặ': "ʔ↓", 'ẹ': "ʔ↓", 'ệ': "ʔ↓", 'ọ': "ʔ↓", 'ộ': "ʔ↓", 'ợ': "ʔ↓", 'ụ': "ʔ↓", 'ự': "ʔ↓", 'ỵ': "ʔ↓",
+	'ạ': "ʔ↓", 'ặ': "ʔ↓", 'ẹ': "ʔ↓", 'ệ': "ʔ↓", 'ị': "ʔ↓", 'ọ': "ʔ↓", 'ộ': "ʔ↓", 'ợ': "ʔ↓", 'ụ': "ʔ↓", 'ự': "ʔ↓", 'ỵ': "ʔ↓",
 }
 
 // viSingle maps a lone consonant for codas and stray letters.
@@ -228,16 +243,21 @@ var viNucleusPatterns = map[string]bool{
 	// triples
 	"uôi": true, "ươi": true, "ưu": true, "ươu": true,
 	"uyê": true, "uya": true, "uoi": true,
+	"iêu": true, "yêu": true, "uyu": true,
+	// diphthongs the first pass missed: gửi/ngửi (ưi), thây/cây/máy (ây),
+	// kêu/thêu (êu), and the rare oă.
+	"ưi": true, "ây": true, "êu": true, "oă": true,
 }
 
-// enLetterNames spells an uppercase acronym letter by letter, all symbols in
-// the model vocabulary.
+// enLetterNames spells an uppercase acronym letter by letter, in the Misaki
+// notation us_gold uses (eɪ -> A, aɪ -> I, oʊ -> O, ʤ, no length mark), all
+// symbols in the model vocabulary.
 var enLetterNames = map[rune]string{
-	'A': "eɪ", 'B': "biː", 'C': "siː", 'D': "diː", 'E': "iː", 'F': "ɛf",
-	'G': "dʒiː", 'H': "eɪtʃ", 'I': "aɪ", 'J': "dʒeɪ", 'K': "eɪ", 'L': "ɛl",
-	'M': "ɛm", 'N': "ɛn", 'O': "oʊ", 'P': "piː", 'Q': "kjuː", 'R': "ɑː",
-	'S': "ɛs", 'T': "tiː", 'U': "juː", 'V': "viː", 'W': "dʌbljuː",
-	'X': "ɛks", 'Y': "waɪ", 'Z': "ziː",
+	'A': "A", 'B': "bi", 'C': "si", 'D': "di", 'E': "i", 'F': "ɛf",
+	'G': "ʤi", 'H': "Aʧ", 'I': "I", 'J': "ʤA", 'K': "kA", 'L': "ɛl",
+	'M': "ɛm", 'N': "ɛn", 'O': "O", 'P': "pi", 'Q': "kju", 'R': "ɑ",
+	'S': "ɛs", 'T': "ti", 'U': "ju", 'V': "vi", 'W': "dʌblju",
+	'X': "ɛks", 'Y': "wI", 'Z': "zi",
 }
 
 // viPunctKeep passes through unchanged: all are in the model vocabulary.
@@ -257,15 +277,16 @@ var viPunctMap = map[rune]string{
 var viBaseOf = map[rune]rune{
 	'à': 'a', 'á': 'a', 'ả': 'a', 'ã': 'a', 'ạ': 'a',
 	'ằ': 'ă', 'ắ': 'ă', 'ẵ': 'ă', 'ặ': 'ă',
-	'ầ': 'â', 'ấ': 'â', 'ậ': 'â',
-	'è': 'e', 'é': 'e', 'ẽ': 'e', 'ẹ': 'e',
-	'ề': 'ê', 'ế': 'ê', 'ễ': 'ê', 'ệ': 'ê',
+	'ầ': 'â', 'ấ': 'â', 'ẩ': 'â', 'ậ': 'â',
+	'è': 'e', 'é': 'e', 'ẻ': 'e', 'ẽ': 'e', 'ẹ': 'e',
+	'ề': 'ê', 'ế': 'ê', 'ể': 'ê', 'ễ': 'ê', 'ệ': 'ê',
+	'ì': 'i', 'í': 'i', 'ỉ': 'i', 'ĩ': 'i', 'ị': 'i',
 	'ò': 'o', 'ó': 'o', 'ỏ': 'o', 'õ': 'o', 'ọ': 'o',
 	'ồ': 'ô', 'ố': 'ô', 'ổ': 'ô', 'ỗ': 'ô', 'ộ': 'ô',
 	'ờ': 'ơ', 'ớ': 'ơ', 'ở': 'ơ', 'ỡ': 'ơ', 'ợ': 'ơ',
-	'ù': 'u', 'ú': 'u', 'ũ': 'u', 'ụ': 'u',
-	'ừ': 'ư', 'ứ': 'ư', 'ữ': 'ư', 'ự': 'ư',
-	'ỳ': 'y', 'ý': 'y', 'ỹ': 'y', 'ỵ': 'y',
+	'ù': 'u', 'ú': 'u', 'ủ': 'u', 'ũ': 'u', 'ụ': 'u',
+	'ừ': 'ư', 'ứ': 'ư', 'ử': 'ư', 'ữ': 'ư', 'ự': 'ư',
+	'ỳ': 'y', 'ý': 'y', 'ỷ': 'y', 'ỹ': 'y', 'ỵ': 'y',
 }
 
 // viBase strips the tone diacritic from a vowel: ầ -> â, ệ -> ê.
@@ -398,7 +419,10 @@ func spellAcronym(w string) string {
 }
 
 // phonemizeVi applies the vig2p syllable rules to one word. Hyphenated and
-// apostrophe parts are phonemized separately and joined.
+// apostrophe parts are phonemized separately and joined. A part that fails
+// the strict rhyme whitelist falls back to the lenient rules, which never
+// return empty for a vowel-bearing word, and is counted so the miss shows up
+// in the metrics instead of dropping the word.
 func phonemizeVi(word string) string {
 	parts := strings.FieldsFunc(word, func(r rune) bool { return r == '-' || r == '\'' })
 	var b strings.Builder
@@ -406,17 +430,53 @@ func phonemizeVi(word string) string {
 		if p == "" {
 			continue
 		}
-		out, _ := phonemizeViSyllable(p)
+		out, ok := viSyllable(p, true)
+		if !ok {
+			if viHasVowel(p) {
+				lenientWords.Add(1)
+				slog.Debug("vig2p: rhyme not in the whitelist, used lenient rules", "word", p)
+				out, _ = viSyllable(p, false)
+			} else {
+				out = viConsonants(p)
+			}
+		}
 		b.WriteString(out)
 	}
 	return b.String()
 }
 
-// phonemizeViSyllable parses one syllable: onset, nucleus, tone, coda. It
-// reports ok=false when the word is not a clean Vietnamese syllable (no
-// vowel, illegal nucleus pattern, or a coda that is not a single unit), so
-// the router can fall through to the English dictionary.
-func phonemizeViSyllable(word string) (string, bool) {
+// viHasVowel reports whether the word contains at least one vowel rune.
+func viHasVowel(word string) bool {
+	for _, r := range word {
+		if viIsVowel(r) {
+			return true
+		}
+	}
+	return false
+}
+
+// viConsonants maps a vowel-less rune run through the single-consonant table.
+func viConsonants(word string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(word) {
+		if ipa, ok := viSingle[r]; ok {
+			b.WriteString(ipa)
+		}
+	}
+	return b.String()
+}
+
+// phonemizeViSyllable parses one syllable strictly and reports ok=false when
+// the word is not a clean Vietnamese syllable, so the router can fall through
+// to the English dictionary.
+func phonemizeViSyllable(word string) (string, bool) { return viSyllable(word, true) }
+
+// viSyllable parses one syllable: onset, nucleus, tone, coda. strict=true
+// also requires a legal nucleus pattern and a single legal coda unit, which
+// is what routes the word to the Vietnamese rules. strict=false skips both
+// checks: a word that fails the whitelist still emits audio through the same
+// rules instead of vanishing.
+func viSyllable(word string, strict bool) (string, bool) {
 	runes := []rune(strings.ToLower(word))
 	lower := strings.ToLower(word)
 	i := 0
@@ -440,12 +500,18 @@ func phonemizeViSyllable(word string) (string, bool) {
 		}
 	}
 	if mv < 0 {
-		return "", false
+		if strict {
+			return "", false
+		}
+		return viConsonants(word), true
 	}
 	for j := 0; j < mv; j++ {
 		ipa, ok := viSingle[rest[j]]
 		if !ok {
-			return "", false
+			if strict {
+				return "", false
+			}
+			continue // lenient: skip the stray consonant
 		}
 		lead += ipa
 	}
@@ -460,12 +526,12 @@ func phonemizeViSyllable(word string) (string, bool) {
 	for _, r := range nucleus {
 		pat.WriteRune(viBase(r))
 	}
-	if !viNucleusPatterns[pat.String()] {
+	if strict && !viNucleusPatterns[pat.String()] {
 		return "", false
 	}
 	// Coda must be empty or one valid unit.
 	codaStr := string(coda)
-	if codaStr != "" && !viCodaUnits[codaStr] {
+	if strict && codaStr != "" && !viCodaUnits[codaStr] {
 		return "", false
 	}
 	tone := ""

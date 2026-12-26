@@ -23,3 +23,11 @@ type Decoder interface {
 type Phonemizer interface {
 	Phonemize(text string) (string, error)
 }
+
+// WordDropCounter is implemented by a phonemizer that counts words it could
+// not parse with its strict rhyme whitelist and emitted with the lenient
+// rules instead. A nonzero count means the whitelist is missing a rhyme; the
+// word is never dropped silently.
+type WordDropCounter interface {
+	DroppedWords() int64
+}

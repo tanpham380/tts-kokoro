@@ -850,6 +850,7 @@ func (e *Engine) Metrics() map[string]any {
 		"realtime_factor":     round4(rtf),
 		"rtf":                 round4(rtf),
 		"dropped_phonemes":    e.droppedPhonemes(),
+		"dropped_words":       e.droppedWords(),
 	}
 }
 
@@ -858,6 +859,16 @@ func (e *Engine) Metrics() map[string]any {
 func (e *Engine) droppedPhonemes() int64 {
 	if c, ok := e.decoder.(inference.DroppedPhonemeCounter); ok {
 		return c.DroppedPhonemes()
+	}
+	return 0
+}
+
+// droppedWords reports the phonemizer's lenient-fallback counter when the
+// phonemizer exposes one. It counts words the rhyme whitelist could not parse
+// and that were emitted with the lenient rules instead of being dropped.
+func (e *Engine) droppedWords() int64 {
+	if c, ok := e.phonemizer.(inference.WordDropCounter); ok {
+		return c.DroppedWords()
 	}
 	return 0
 }
@@ -899,6 +910,7 @@ func (e *Engine) Prometheus() string {
 	metric("kokoro_cache_entries", "gauge", "Entries currently in the audio cache.", float64(stats.Entries))
 	metric("kokoro_cache_bytes", "gauge", "Bytes currently held by the audio cache.", float64(stats.Bytes))
 	metric("kokoro_dropped_phonemes_total", "counter", "IPA runes the vocab filter dropped, excluding whitespace.", float64(e.droppedPhonemes()))
+	metric("kokoro_dropped_words_total", "counter", "Words the rhyme whitelist could not parse and emitted with the lenient rules.", float64(e.droppedWords()))
 	return strings.Join(lines, "\n") + "\n"
 }
 
