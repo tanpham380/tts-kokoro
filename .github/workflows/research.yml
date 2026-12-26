@@ -1,0 +1,158 @@
+name: Research
+
+# Runs the production measurements on CI, never on a dev machine:
+#
+#   measure    builds cmd/streamwin against the real graph, runs the window
+#              slip measurement (default 10 vs 15 chunks), and scores the
+#              stitched audio against the offline full decode with WER.
+#   benchmark  builds the server, runs it on the real model on CPU, drives
+#              requests and reads RTF and latency from /metrics.
+#
+# The model comes from Hugging Face (fast on the runner); the sea-g2p
+# dictionary from the sea-g2p release.
+
+on:
+  workflow_dispatch:
+    inputs:
+      windows:
+        description: 'Window sizes in chunks for the slip measurement'
+        default: '10,15'
+
+env:
+  MODEL_BASE: https://huggingface.co/contextboxai/Kokoro-Vietnamese/resolve/main
+  ORT_VERSION: 1.31.1
+
+jobs:
+  measure:
+    name: Window slip + WER
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27'
+
+      - name: Download model
+        run: |
+          mkdir -p "$RUNNER_TEMP/models/voicepacks"
+          curl -fsSL -o "$RUNNER_TEMP/models/config.json" "$MODEL_BASE/config.json"
+          curl -fsSL -o "$RUNNER_TEMP/models/voices.json" "$MODEL_BASE/voices.json"
+          curl -fsSL -o "$RUNNER_TEMP/models/kokoro_vi.onnx" "$MODEL_BASE/kokoro_vi.onnx"
+          for v in diem_trinh duc_an duc_duy hung_thinh mai_linh mai_loan manh_dung my_yen ngoc_huyen phat_tai storyvert thanh_dat thuc_trinh tuan_ngoc; do
+            curl -fsSL -o "$RUNNER_TEMP/models/voicepacks/$v.pt" "$MODEL_BASE/voicepacks/$v.pt"
+          done
+
+      - name: Download onnxruntime
+        run: |
+          mkdir -p "$RUNNER_TEMP/ort"
+          curl -fsSL -o "$RUNNER_TEMP/ort/ort.tgz" "https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VERSION}/onnxruntime-linux-x64-${ORT_VERSION}.tgz"
+          tar -xzf "$RUNNER_TEMP/ort/ort.tgz" -C "$RUNNER_TEMP/ort" --strip-components=1
+
+      - name: Build streamwin
+        run: |
+          CGO_ENABLED=1 CGO_CFLAGS="-I$RUNNER_TEMP/ort/include" CGO_LDFLAGS="-L$RUNNER_TEMP/ort/lib -lonnxruntime" \
+            go build -tags onnx -o "$RUNNER_TEMP/streamwin" ./cmd/streamwin
+
+      - name: Run window slip measurement
+        run: |
+          set -o pipefail
+          ORT_SHARED_LIBRARY="$RUNNER_TEMP/ort/lib/libonnxruntime.so" \
+            "$RUNNER_TEMP/streamwin" -model "$RUNNER_TEMP/models" -out "$RUNNER_TEMP/out" \
+            -windows "${{ inputs.windows }}" | tee "$RUNNER_TEMP/measure.txt"
+
+      - name: WER against offline full
+        run: |
+          set -o pipefail
+          # faster-whisper 1.1+ passes metadata_errors to PyAV; pin the pair
+          # that the runner's PyAV accepts.
+          pip3 install --quiet faster-whisper==1.0.3
+          python3 scripts/wer.py "$RUNNER_TEMP/out/ref.txt" \
+            "$RUNNER_TEMP/out/offline.wav" \
+            "$RUNNER_TEMP/out/win10.wav" \
+            "$RUNNER_TEMP/out/win15.wav" | tee "$RUNNER_TEMP/wer.txt"
+
+      - name: Summary
+        run: |
+          { echo '## Window slip (logit_rel per window)'; cat "$RUNNER_TEMP/measure.txt";
+            echo; echo '## WER (faster-whisper small, vi)'; cat "$RUNNER_TEMP/wer.txt"; } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: streamwin-audio
+          path: |
+            ${{ runner.temp }}/out/offline.wav
+            ${{ runner.temp }}/out/win10.wav
+            ${{ runner.temp }}/out/win15.wav
+
+  benchmark:
+    name: CPU benchmark
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27'
+
+      - name: Download model and dictionary
+        run: |
+          mkdir -p "$RUNNER_TEMP/models/voicepacks"
+          curl -fsSL -o "$RUNNER_TEMP/models/config.json" "$MODEL_BASE/config.json"
+          curl -fsSL -o "$RUNNER_TEMP/models/voices.json" "$MODEL_BASE/voices.json"
+          curl -fsSL -o "$RUNNER_TEMP/models/kokoro_vi.onnx" "$MODEL_BASE/kokoro_vi.onnx"
+          for v in diem_trinh duc_an duc_duy hung_thinh mai_linh mai_loan manh_dung my_yen ngoc_huyen phat_tai storyvert thanh_dat thuc_trinh tuan_ngoc; do
+            curl -fsSL -o "$RUNNER_TEMP/models/voicepacks/$v.pt" "$MODEL_BASE/voicepacks/$v.pt"
+          done
+          curl -fsSL -o "$RUNNER_TEMP/models/sea_g2p.bin" \
+            "https://github.com/pnnbao97/sea-g2p/releases/download/v0.13.0/sea_g2p.bin"
+          # The server links libsea_g2p_rs via cgo; the Dockerfile bakes it,
+          # the CI job downloads it next to the model.
+          mkdir -p "$RUNNER_TEMP/sea"
+          curl -fsSL -o "$RUNNER_TEMP/sea/libsea_g2p_rs.so" \
+            "https://github.com/pnnbao97/sea-g2p/releases/download/v0.13.0/libsea_g2p_rs-linux-x86_64.so"
+
+      - name: Download onnxruntime
+        run: |
+          mkdir -p "$RUNNER_TEMP/ort"
+          curl -fsSL -o "$RUNNER_TEMP/ort/ort.tgz" "https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VERSION}/onnxruntime-linux-x64-${ORT_VERSION}.tgz"
+          tar -xzf "$RUNNER_TEMP/ort/ort.tgz" -C "$RUNNER_TEMP/ort" --strip-components=1
+
+      - name: Build server
+        run: |
+          CGO_ENABLED=1 CGO_CFLAGS="-I$RUNNER_TEMP/ort/include" CGO_LDFLAGS="-L$RUNNER_TEMP/ort/lib -L$RUNNER_TEMP/sea -lonnxruntime" \
+            go build -tags onnx -o "$RUNNER_TEMP/server" ./cmd/server
+
+      - name: Run and measure
+        run: |
+          set -o pipefail
+          LD_LIBRARY_PATH="$RUNNER_TEMP/ort/lib:$RUNNER_TEMP/sea" \
+          ORT_SHARED_LIBRARY="$RUNNER_TEMP/ort/lib/libonnxruntime.so" SEA_G2P_DICT="$RUNNER_TEMP/models/sea_g2p.bin" \
+            MODEL_PATH="$RUNNER_TEMP/models" DEVICE=cpu PRELOAD=true WARMUP=false PORT=8880 \
+            "$RUNNER_TEMP/server" --host 127.0.0.1 --port 8880 > "$RUNNER_TEMP/server.log" 2>&1 &
+          ready=0
+          for i in $(seq 1 90); do
+            if curl -fsS -m 5 http://127.0.0.1:8880/ready >/dev/null 2>&1; then ready=1; break; fi
+            sleep 1
+          done
+          if [ "$ready" != 1 ]; then
+            echo "server not ready after 90s"
+            cat "$RUNNER_TEMP/server.log"
+            exit 1
+          fi
+          start=$(date +%s.%N)
+          for i in 1 2 3 4 5 6 7 8; do
+            curl -fsS -m 120 http://127.0.0.1:8880/v1/audio/speech \
+              -H 'Content-Type: application/json' \
+              -d '{"model":"Kokoro-Vietnamese","input":"Câu số '"$i"' để đo hiệu năng trên bộ vi xử lý thật.","voice":"diem_trinh","response_format":"pcm"}' \
+              -o /dev/null
+          done
+          end=$(date +%s.%N)
+          echo "wall for 8 requests: $(echo "$end - $start" | bc) s"
+          curl -fsS http://127.0.0.1:8880/metrics | grep -E "realtime_factor|latency|audio_seconds|synth_seconds"
+          echo "---- server log ----"
+          cat "$RUNNER_TEMP/server.log"
+        shell: bash
+
+      - name: Summary
+        run: echo 'See the Run and measure step log for wall time and /metrics.' >> "$GITHUB_STEP_SUMMARY"
