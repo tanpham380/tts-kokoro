@@ -40,6 +40,11 @@ RUN curl -fsSL "https://github.com/pnnbao97/sea-g2p/releases/download/v${SEA_G2P
     && curl -fsSL "https://github.com/pnnbao97/sea-g2p/releases/download/v${SEA_G2P_VERSION}/sea_g2p.h" \
         -o /usr/local/include/sea_g2p.h \
     && [ "$(head -c 4 /usr/local/lib/libsea_g2p_rs.so | od -An -tx1 | tr -d ' \n')" = "7f454c46" ]
+# The normalizer dictionary baked into the image: the server falls back to it
+# when the mounted model directory does not carry sea_g2p.bin.
+RUN mkdir -p /usr/local/share/sea_g2p \
+    && curl -fsSL "https://github.com/pnnbao97/sea-g2p/releases/download/v${SEA_G2P_VERSION}/sea_g2p.bin" \
+        -o /usr/local/share/sea_g2p/sea_g2p.bin
 
 WORKDIR /src
 COPY go.mod go.sum ./

@@ -9,6 +9,17 @@ import "context"
 type DecodeOptions struct {
 	Voice string
 	Speed float64
+	// Window is the chunk count one streaming window carries for
+	// StreamDecoder.StreamChunks. Zero means the backend default.
+	Window int
+}
+
+// StreamDecoder is implemented by decoders that decode windowed streaming
+// requests against a non-streaming graph: Stream for one phoneme string,
+// StreamChunks for a list of chunks.
+type StreamDecoder interface {
+	Stream(ctx context.Context, phonemes string, opts DecodeOptions) ([]float32, error)
+	StreamChunks(ctx context.Context, chunks []string, opts DecodeOptions) ([]float32, error)
 }
 
 // Decoder turns one phoneme sequence into audio. Implementations run on the

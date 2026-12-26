@@ -149,6 +149,7 @@ type Engine struct {
 	maxQueued                   int
 	requests, succeeded, failed int64
 	synthSeconds, audioSeconds  float64
+	latencyLast                 float64
 }
 
 // New builds an engine.
@@ -536,6 +537,7 @@ func (e *Engine) finish(produced int, seconds float64, ok bool) {
 	e.mu.Lock()
 	e.requests++
 	e.synthSeconds += seconds
+	e.latencyLast = seconds
 	e.audioSeconds += float64(produced) / float64(e.settings.SampleRate)
 	if ok {
 		e.succeeded++
@@ -840,18 +842,28 @@ func (e *Engine) Metrics() map[string]any {
 		rtf = e.synthSeconds / e.audioSeconds
 	}
 	return map[string]any{
-		"requests_total":      e.requests,
-		"requests_success":    e.succeeded,
-		"requests_failed":     e.failed,
-		"queued":              queued,
-		"max_queued":          e.maxQueued,
-		"audio_seconds_total": round3(e.audioSeconds),
-		"synth_seconds_total": round3(e.synthSeconds),
-		"realtime_factor":     round4(rtf),
-		"rtf":                 round4(rtf),
-		"dropped_phonemes":    e.droppedPhonemes(),
-		"dropped_words":       e.droppedWords(),
+		"requests_total":       e.requests,
+		"requests_success":     e.succeeded,
+		"requests_failed":      e.failed,
+		"queued":               queued,
+		"max_queued":           e.maxQueued,
+		"audio_seconds_total":  round3(e.audioSeconds),
+		"synth_seconds_total":  round3(e.synthSeconds),
+		"realtime_factor":      round4(rtf),
+		"rtf":                  round4(rtf),
+		"latency_seconds_avg":  latencyAvg(e),
+		"latency_seconds_last": round4(e.latencyLast),
+		"dropped_phonemes":     e.droppedPhonemes(),
+		"dropped_words":        e.droppedWords(),
 	}
+}
+
+// latencyAvg reports the mean wall time per synthesis request, in seconds.
+func latencyAvg(e *Engine) float64 {
+	if e.requests <= 0 {
+		return 0
+	}
+	return round4(e.synthSeconds / float64(e.requests))
 }
 
 // droppedPhonemes reports the decoder's dropped-phoneme counter when the
@@ -903,6 +915,8 @@ func (e *Engine) Prometheus() string {
 	metric("kokoro_audio_seconds_total", "counter", "Audio produced, in seconds.", round3(e.audioSeconds))
 	metric("kokoro_synth_seconds_total", "counter", "Time spent decoding, in seconds.", round3(e.synthSeconds))
 	metric("kokoro_realtime_factor", "gauge", "Decode seconds per audio second; below 1.0 is faster than real time.", round4(rtf))
+	metric("kokoro_latency_seconds_avg", "gauge", "Mean wall time per synthesis request, in seconds.", latencyAvg(e))
+	metric("kokoro_latency_seconds_last", "gauge", "Wall time of the last synthesis request, in seconds.", round4(e.latencyLast))
 	metric("kokoro_model_loaded", "gauge", "1 when the model is in memory.", boolFloat(loaded))
 	metric("kokoro_voices_loaded", "gauge", "Voicepacks currently resident.", float64(e.settings.MaxConcurrency))
 	metric("kokoro_cache_hits_total", "counter", "Audio cache hits.", float64(stats.Hits))

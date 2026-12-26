@@ -3,6 +3,9 @@ package inference
 import (
 	"context"
 	"fmt"
+	"os"
+	"strconv"
+	"strings"
 	"sync/atomic"
 )
 
@@ -70,6 +73,18 @@ type ONNXBackend struct {
 // DroppedPhonemes reports how many out-of-vocab IPA runes the vocab filter has
 // dropped so far. It implements DroppedPhonemeCounter for the metrics layer.
 func (b *ONNXBackend) DroppedPhonemes() int64 { return b.dropped.Load() }
+
+// VoiceRows reports the number of style rows a voicepack carries, so tools can
+// tell when a long window clamps the style row index.
+func (b *ONNXBackend) VoiceRows(voice string) int {
+	if n, ok := b.voiceRows[voice]; ok {
+		return n
+	}
+	if rows, ok := b.voicepacks[voice]; ok {
+		return len(rows) / StyleDim
+	}
+	return 0
+}
 
 // BatchRunner returns the session as a batch runner when the session supports
 // one, so the batch layer can group concurrent decodes. It returns nil for a
@@ -147,4 +162,116 @@ func (b *ONNXBackend) Decode(_ context.Context, phonemes string, opts DecodeOpti
 		return nil, err
 	}
 	return b.session.Run(ids, refS, float32(opts.Speed))
+}
+
+// DefaultStreamWindow is the number of chunks one streaming window carries
+// when the caller does not pick a size.
+const DefaultStreamWindow = 10
+
+// StreamChunks implements StreamDecoder: the chunks decode as consecutive
+// windows of at most window chunks each, one graph call per window, and the
+// window waveforms concatenate. A window longer than the position limit is
+// split so the graph never sees more than MaxPosition-2 tokens.
+func (b *ONNXBackend) StreamChunks(ctx context.Context, chunks []string, opts DecodeOptions) ([]float32, error) {
+	w := opts.Window
+	if w <= 0 {
+		w = DefaultStreamWindow
+	}
+	var out []float32
+	for i := 0; i < len(chunks); i += w {
+		end := i + w
+		if end > len(chunks) {
+			end = len(chunks)
+		}
+		window := joinChunks(chunks[i:end])
+		wave, err := b.Decode(ctx, window, opts)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, wave...)
+	}
+	return out, nil
+}
+
+// Stream implements StreamDecoder for one phoneme string: strings that fit
+// the position limit run in a single graph call; longer ones split at rune
+// boundaries into windows of at most MaxPosition-2 runes and concatenate.
+func (b *ONNXBackend) Stream(ctx context.Context, phonemes string, opts DecodeOptions) ([]float32, error) {
+	limit := MaxPosition - 2
+	if len([]rune(phonemes)) <= limit {
+		return b.Decode(ctx, phonemes, opts)
+	}
+	runes := []rune(phonemes)
+	var out []float32
+	for i := 0; i < len(runes); i += limit {
+		end := i + limit
+		if end > len(runes) {
+			end = len(runes)
+		}
+		wave, err := b.Decode(ctx, string(runes[i:end]), opts)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, wave...)
+	}
+	return out, nil
+}
+
+// joinChunks glues window chunks into one phoneme string. Chunks carry their
+// own punctuation phonemes, so no separator is inserted.
+func joinChunks(chunks []string) string {
+	var sb strings.Builder
+	for _, c := range chunks {
+		sb.WriteString(c)
+	}
+	return sb.String()
+}
+
+// SessionConfig is the onnxruntime session configuration read from the
+// environment. One source so the server and the experiment tools agree.
+type SessionConfig struct {
+	Device        string
+	Provider      string
+	SharedLibrary string
+	IntraOp       int
+	InterOp       int
+	CPUMemArena   bool
+	CUDADeviceID  int
+}
+
+// LoadSessionConfig reads the ORT_* environment and DEVICE. Provider empty
+// means cuda when Device starts with "cuda", else cpu, so --device cuda and
+// DEVICE=cuda select the GPU graph without a second variable.
+func LoadSessionConfig() SessionConfig {
+	c := SessionConfig{Device: os.Getenv("DEVICE")}
+	c.Provider = os.Getenv("ORT_EXECUTION_PROVIDER")
+	c.SharedLibrary = os.Getenv("ORT_SHARED_LIBRARY")
+	c.IntraOp = envInt("ORT_INTRA_OP_THREADS")
+	c.InterOp = envInt("ORT_INTER_OP_THREADS")
+	c.CUDADeviceID = envInt("ORT_CUDA_DEVICE_ID")
+	if arena := os.Getenv("ORT_CPU_ARENA"); arena != "" {
+		c.CPUMemArena, _ = strconv.ParseBool(arena)
+	}
+	if c.Provider == "" {
+		if strings.HasPrefix(strings.ToLower(c.Device), "cuda") {
+			c.Provider = "cuda"
+		} else {
+			c.Provider = "cpu"
+		}
+	}
+	return c
+}
+
+// envInt reads a positive integer from the environment, returning 0 when unset
+// or invalid.
+func envInt(name string) int {
+	v := os.Getenv(name)
+	if v == "" {
+		return 0
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 0 {
+		return 0
+	}
+	return n
 }

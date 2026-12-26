@@ -2,11 +2,11 @@
 #
 # Import it on the GPUStack Inference Backends page ("Add Backend" -> paste YAML).
 #
-# Two stacks, one backend:
-#   version 1.0.5      framework cuda -> GPU workers, original Python server
-#                      (torch cu126, image py-1.0.0-gpu)
+# One codebase, two images:
+#   version 1.0.5      framework cuda -> GPU workers, Go ONNX server with the
+#                      CUDA EP (image v1.05-gpu, onnxruntime 1.31.1 gpu_cuda12)
 #   version 1.0.5-cpu  framework cpu  -> CPU workers, Go ONNX server
-#                      (image v1.05-cpu, onnxruntime 1.31.1)
+#                      (image v1.05-cpu, onnxruntime 1.31.1 CPU)
 #
 # How GPUStack orchestrates this:
 #   backend_name:      Kokoro-TTS-Vietnamese-custom (ends with -custom)
@@ -30,10 +30,12 @@ default_env:
   DEFAULT_VOICE: diem_trinh
 version_configs:
   "1.0.5":
-    # GPU: original Python server, torch cu126. Built by .github/workflows/python-image.yml
-    # from the py-1.0.0 tag.
-    image_name: phamthanhtanlop92/tts-kokoro-vie:py-1.0.0-gpu
+    # GPU: Go server, onnxruntime 1.31.1 with the CUDA EP.
+    image_name: phamthanhtanlop92/tts-kokoro-vie:v1.05-gpu
     custom_framework: cuda
+    env:
+      BATCH_MAX_SIZE: "8"
+      MAX_CONCURRENCY: "8"
     run_command: >-
       --model-path {{model_path}} --served-model-name {{model_name}}
       --host {{worker_ip}} --port {{port}}
