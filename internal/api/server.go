@@ -304,12 +304,6 @@ func (s *Server) speech(w http.ResponseWriter, r *http.Request) {
 		stream = true
 		req.StreamFormat = "audio"
 	}
-	if stream && (req.ResponseFormat == "mp3" || req.ResponseFormat == "aac" || req.ResponseFormat == "opus") {
-		// Per-chunk ffmpeg encoders reset and add seams; force wav.
-		s.log.Warn("streaming with a lossy format forced to wav", "format", req.ResponseFormat)
-		req.ResponseFormat = "wav"
-	}
-
 	if stream {
 		s.streamSpeech(w, r, engReq, req)
 		return
@@ -353,6 +347,10 @@ func (s *Server) streamSpeech(w http.ResponseWriter, r *http.Request, engReq eng
 			_, _ = w.Write(audio.WAVStreamingHeader(s.eng.SampleRateOf()))
 			flusher.Flush()
 		}
+		if req.ResponseFormat == "mp3" || req.ResponseFormat == "aac" || req.ResponseFormat == "opus" {
+			s.streamLossy(w, flusher, chunks, errs, req.ResponseFormat)
+			return
+		}
 		first := true
 		for chunk := range chunks {
 			if !first && s.eng.SeamFadeOn() {
@@ -390,6 +388,39 @@ func (s *Server) streamSpeech(w http.ResponseWriter, r *http.Request, engReq eng
 	sse(map[string]any{"type": "speech.audio.done"})
 	fmt.Fprint(w, "data: [DONE]\n\n")
 	flusher.Flush()
+}
+
+// streamLossy streams a lossy format through one persistent ffmpeg process:
+// engine chunks are fed to its stdin while its encoded frames are written to
+// the client concurrently. A client disconnect cancels the process.
+func (s *Server) streamLossy(w http.ResponseWriter, flusher http.Flusher, chunks <-chan engine.Chunk, errs <-chan error, format string) {
+	enc, err := audio.NewStreamEncoder(format, s.eng.SampleRateOf())
+	if err != nil {
+		writeError(w, busyError(err))
+		return
+	}
+	fed := make(chan struct{})
+	go func() {
+		defer close(fed)
+		defer enc.Close()
+		for chunk := range chunks {
+			if _, err := enc.Write(audio.ToPCM16LE(chunk.Samples)); err != nil {
+				enc.Cancel()
+				return
+			}
+		}
+	}()
+	for frame := range enc.Chunks() {
+		if _, err := w.Write(frame); err != nil {
+			enc.Cancel()
+			return
+		}
+		flusher.Flush()
+	}
+	<-fed
+	if err := <-errs; err != nil {
+		s.log.Warn("stream failed", "err", err)
+	}
 }
 
 func (s *Server) listVoices(w http.ResponseWriter, r *http.Request) {

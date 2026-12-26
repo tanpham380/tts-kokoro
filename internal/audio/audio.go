@@ -7,8 +7,10 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os/exec"
+	"sync"
 )
 
 // ErrEncode reports a format the server cannot produce.
@@ -165,6 +167,91 @@ func ffmpegEncode(pcm []byte, sampleRate int, format string) ([]byte, error) {
 		return nil, fmt.Errorf("%w: ffmpeg %s: %v", ErrEncode, format, err)
 	}
 	return out.Bytes(), nil
+}
+
+// StreamEncoder is one persistent ffmpeg process per stream. It reads raw
+// s16le mono PCM on stdin and emits encoded frames on stdout continuously, so
+// a lossy stream costs a single process instead of one per chunk.
+type StreamEncoder struct {
+	cmd    *exec.Cmd
+	stdin  io.WriteCloser
+	chunks chan []byte
+	done   chan error
+	cancel chan struct{}
+	once   sync.Once
+}
+
+// NewStreamEncoder starts ffmpeg for the format at the given sample rate.
+func NewStreamEncoder(format string, sampleRate int) (*StreamEncoder, error) {
+	args := []string{"-hide_banner", "-loglevel", "error", "-f", "s16le", "-ar", fmt.Sprint(sampleRate), "-ac", "1", "-i", "pipe:0"}
+	args = append(args, FFMPEGOutputArgs[format]...)
+	args = append(args, "pipe:1")
+	cmd := exec.Command("ffmpeg", args...)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, err
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	e := &StreamEncoder{
+		cmd:    cmd,
+		stdin:  stdin,
+		chunks: make(chan []byte, 8),
+		done:   make(chan error, 1),
+		cancel: make(chan struct{}),
+	}
+	go func() {
+		buf := make([]byte, 32*1024)
+		for {
+			n, err := stdout.Read(buf)
+			if n > 0 {
+				cp := make([]byte, n)
+				copy(cp, buf[:n])
+				select {
+				case e.chunks <- cp:
+				case <-e.cancel:
+				}
+			}
+			if err != nil {
+				break
+			}
+		}
+		close(e.chunks)
+		e.done <- cmd.Wait()
+	}()
+	return e, nil
+}
+
+// Write feeds raw s16le PCM to the encoder.
+func (e *StreamEncoder) Write(p []byte) (int, error) { return e.stdin.Write(p) }
+
+// Chunks returns the encoded output frames.
+func (e *StreamEncoder) Chunks() <-chan []byte { return e.chunks }
+
+// Close closes stdin so ffmpeg flushes its last frames, then waits for the
+// process. It is safe to call once.
+func (e *StreamEncoder) Close() error {
+	var err error
+	e.once.Do(func() {
+		_ = e.stdin.Close()
+		err = <-e.done
+	})
+	return err
+}
+
+// Cancel kills the process and releases the reader goroutine without waiting
+// for a clean flush; used on client disconnect.
+func (e *StreamEncoder) Cancel() {
+	e.once.Do(func() {
+		close(e.cancel)
+		_ = e.cmd.Process.Kill()
+		<-e.done
+	})
 }
 
 // Base64Chunk encodes one SSE audio delta payload.
