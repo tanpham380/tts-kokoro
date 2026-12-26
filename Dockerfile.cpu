@@ -32,11 +32,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 # Prebuilt sea-g2p C ABI: shared library plus the header declaring the six
-# functions internal/text/normalize_onnx.go calls.
+# functions internal/text/normalize_onnx.go calls. The ELF magic check fails
+# the build here on a truncated or corrupt download instead of at link time.
 RUN curl -fsSL "https://github.com/pnnbao97/sea-g2p/releases/download/v${SEA_G2P_VERSION}/libsea_g2p_rs-linux-x86_64.so" \
         -o /usr/local/lib/libsea_g2p_rs.so \
     && curl -fsSL "https://github.com/pnnbao97/sea-g2p/releases/download/v${SEA_G2P_VERSION}/sea_g2p.h" \
-        -o /usr/local/include/sea_g2p.h
+        -o /usr/local/include/sea_g2p.h \
+    && [ "$(head -c 4 /usr/local/lib/libsea_g2p_rs.so | od -An -tx1 | tr -d ' \n')" = "7f454c46" ]
 
 WORKDIR /src
 COPY go.mod go.sum ./
@@ -47,7 +49,7 @@ COPY internal ./internal
 
 ENV CGO_ENABLED=1 \
     CGO_CFLAGS="-I/usr/local/include" \
-    CGO_LDFLAGS="-L/usr/local/lib -lonnxruntime -lseag2p_rs"
+    CGO_LDFLAGS="-L/usr/local/lib -lonnxruntime -lsea_g2p_rs"
 RUN go build -tags onnx -trimpath -ldflags="-s -w" -o /out/server ./cmd/server
 
 # --------------------------------------------------------------------------- #

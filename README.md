@@ -114,17 +114,16 @@ A modern dark-mode glassmorphic playground with:
 
 - **Python** >= 3.10
 - **ffmpeg** — audio encoding
-- **espeak-ng** — English phonemization fallback
 - **NVIDIA GPU** (optional but recommended for production)
 
 Install system dependencies:
 
 ```bash
 # macOS
-brew install ffmpeg espeak-ng
+brew install ffmpeg
 
 # Ubuntu/Debian
-sudo apt-get install ffmpeg libsndfile1 espeak-ng espeak-ng-data
+sudo apt-get install ffmpeg libsndfile1
 ```
 
 ---

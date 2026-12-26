@@ -4,16 +4,16 @@ import "testing"
 
 func TestResolveAcceptsEveryForm(t *testing.T) {
 	cases := map[string]string{
-		"diem_trinh":            "diem_trinh",
-		"alloy":                 "diem_trinh",
-		"Diễm Trinh":            "diem_trinh",
-		"diễm trinh":            "diem_trinh",
-		"vi_diem_trinh":         "diem_trinh",
+		"diem_trinh":              "diem_trinh",
+		"alloy":                   "diem_trinh",
+		"Diễm Trinh":              "diem_trinh",
+		"diễm trinh":              "diem_trinh",
+		"vi_diem_trinh":           "diem_trinh",
 		"vi_vn_female_diem_trinh": "diem_trinh",
-		"female_ngochuyen":      "ngoc_huyen",
-		"ngochuyen":             "ngoc_huyen",
-		"vi-ngoc-huyen":         "ngoc_huyen",
-		"":                      "diem_trinh", // empty falls back to the default
+		"female_ngochuyen":        "ngoc_huyen",
+		"ngochuyen":               "ngoc_huyen",
+		"vi-ngoc-huyen":           "ngoc_huyen",
+		"":                        "diem_trinh", // empty falls back to the default
 	}
 	for in, want := range cases {
 		got, err := Resolve(in, "diem_trinh")

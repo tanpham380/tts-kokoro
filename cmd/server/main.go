@@ -42,7 +42,7 @@ func run() error {
 	slog.SetDefault(log)
 
 	backendName := getenvOr("BACKEND", defaultBackend())
-	decoder, phonemizer, err := buildBackend(backendName, cfg.ModelPath, cfg.BatchMaxSize)
+	decoder, phonemizer, err := buildBackend(backendName, cfg.ModelPath, cfg.BatchMaxSize, cfg.Device)
 	if err != nil {
 		return err
 	}
@@ -194,12 +194,12 @@ func splitList(v string) []string {
 	return out
 }
 
-func buildBackend(name, modelPath string, batchMax int) (inference.Decoder, inference.Phonemizer, error) {
+func buildBackend(name, modelPath string, batchMax int, device string) (inference.Decoder, inference.Phonemizer, error) {
 	switch name {
 	case "", "fake":
 		return &inference.Fake{}, inference.FakePhonemizer{}, nil
 	case "onnx":
-		return newONNX(modelPath, batchMax)
+		return newONNX(modelPath, batchMax, device)
 	default:
 		return nil, nil, fmt.Errorf("unknown backend %q", name)
 	}

@@ -296,12 +296,19 @@ func (s *wsSession) pumpLossy(ctx context.Context, cancel context.CancelFunc, ch
 			}
 		}
 	}()
+	sendErr := error(nil)
 	for frame := range enc.Chunks() {
 		if err := s.sendDelta(frame); err != nil {
+			sendErr = err
 			break
 		}
 	}
 	cancel()
+	if sendErr != nil {
+		// The client is gone. Kill ffmpeg and release the reader goroutine so
+		// the feed goroutine's Close cannot block on a full stdout pipe.
+		enc.Cancel()
+	}
 	<-fed
 }
 

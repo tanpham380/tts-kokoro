@@ -12,7 +12,7 @@
 package text
 
 /*
-#cgo LDFLAGS: -lseag2p_rs
+#cgo LDFLAGS: -lsea_g2p_rs
 #include <stdlib.h>
 
 typedef struct SeaG2p sea_g2p;

@@ -79,8 +79,7 @@ file. Every emitted symbol is in the model's 178-token vocab, so the
 decoder's vocab filter drops nothing. sea-g2p stays only on the normalize
 side (`internal/text/normalize_onnx.go`, behind the `onnx` tag), where its
 17-stage Rust pipeline rewrites numbers, dates and units and tags English
-words with `<en>...</en>`. espeak-ng (`EspeakPhonemizer`) stays as the
-single-language fallback.
+words with `<en>...</en>`.
 
 ## Measure before optimizing
 

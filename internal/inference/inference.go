@@ -18,8 +18,8 @@ type Decoder interface {
 }
 
 // Phonemizer turns text into the phoneme sequence the decoder consumes. The
-// real one is vig2p with an espeak fallback; the fake returns the text so
-// tests never need the G2P tables.
+// real one is vig2p; the fake returns the text so tests never need the G2P
+// tables.
 type Phonemizer interface {
 	Phonemize(text string) (string, error)
 }

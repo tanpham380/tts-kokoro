@@ -47,12 +47,12 @@ type entry struct {
 
 // AudioCache is a bounded LRU on entries and bytes.
 type AudioCache struct {
-	mu          sync.Mutex
-	maxEntries  int
-	maxBytes    int
-	items       map[string]*list.Element
-	lru         *list.List
-	bytes       int
+	mu                      sync.Mutex
+	maxEntries              int
+	maxBytes                int
+	items                   map[string]*list.Element
+	lru                     *list.List
+	bytes                   int
 	hits, misses, evictions int64
 }
 
@@ -128,7 +128,7 @@ func (c *AudioCache) Stats() Stats {
 	defer c.mu.Unlock()
 	return Stats{
 		Hits:      c.hits,
-		Misses:   c.misses,
+		Misses:    c.misses,
 		Evictions: c.evictions,
 		Entries:   c.lru.Len(),
 		Bytes:     c.bytes,

@@ -45,9 +45,10 @@ import (
 // dictionary), and the normalizer dictionary sea_g2p.bin is opened from the
 // model directory or SEA_G2P_DICT. batchMax above 1 wraps the backend in the
 // length-bucketed batch decoder; batchMax 1 (the default) keeps the zero-
-// overhead single-row path.
-func newONNX(modelPath string, batchMax int) (inference.Decoder, inference.Phonemizer, error) {
-	backend, err := loadBackend(modelPath)
+// overhead single-row path. device selects the CUDA execution provider when
+// ORT_EXECUTION_PROVIDER is not set explicitly.
+func newONNX(modelPath string, batchMax int, device string) (inference.Decoder, inference.Phonemizer, error) {
+	backend, err := loadBackend(modelPath, device)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -64,7 +65,7 @@ func newONNX(modelPath string, batchMax int) (inference.Decoder, inference.Phone
 	return inference.NewBatchDecoder(backend, backend.BatchRunner(), batchMax), inference.NewVig2pPhonemizer(), nil
 }
 
-func loadBackend(modelPath string) (*inference.ONNXBackend, error) {
+func loadBackend(modelPath, device string) (*inference.ONNXBackend, error) {
 	vocab, err := loadVocab(filepath.Join(modelPath, "config.json"))
 	if err != nil {
 		return nil, fmt.Errorf("loading vocab: %w", err)
@@ -73,7 +74,7 @@ func loadBackend(modelPath string) (*inference.ONNXBackend, error) {
 	if err != nil {
 		return nil, fmt.Errorf("loading voicepacks: %w", err)
 	}
-	session, err := newSession(filepath.Join(modelPath, "kokoro_vi.onnx"))
+	session, err := newSession(filepath.Join(modelPath, "kokoro_vi.onnx"), device)
 	if err != nil {
 		return nil, fmt.Errorf("opening session: %w", err)
 	}
@@ -177,6 +178,12 @@ func readPTFloat32(path string) ([]float32, error) {
 // session wraps an onnxruntime dynamic session behind inference.SessionRunner.
 // The dynamic session accepts fresh tensors per call, which fits the variable
 // length of input_ids.
+//
+// Run and RunBatch build fresh tensors per call and hold no shared mutable
+// state, and onnxruntime's OrtSessionRun is safe to call concurrently, so
+// engine workers may decode on the same session at once. runBatchFallback
+// therefore needs no lock of its own: it runs its rows one at a time inside
+// the batch loop's single goroutine.
 type session struct {
 	s *ort.DynamicAdvancedSession
 }
@@ -185,7 +192,7 @@ type session struct {
 // options so a long 510-phoneme chunk does not let ORT grow its arena without
 // returning it to the OS. ORT_INTRA_OP_THREADS, ORT_INTER_OP_THREADS and
 // ORT_CPU_ARENA override the defaults; unset means the library default.
-func newSession(path string) (*session, error) {
+func newSession(path, device string) (*session, error) {
 	if err := ort.InitializeEnvironment(); err != nil {
 		return nil, err
 	}
@@ -207,9 +214,20 @@ func newSession(path string) (*session, error) {
 			opts.SetCpuMemArena(on)
 		}
 	}
-	// CUDA execution provider when asked for. A failure here is fatal: the
-	// server must not silently fall back to CPU when cuda was requested.
-	if strings.EqualFold(os.Getenv("ORT_EXECUTION_PROVIDER"), "cuda") {
+	// CUDA execution provider when asked for. ORT_EXECUTION_PROVIDER wins when
+	// set; otherwise the device setting decides, so --device cuda and
+	// DEVICE=cuda select the GPU graph without a second variable. A failure
+	// here is fatal: the server must not silently fall back to CPU when cuda
+	// was requested.
+	provider := os.Getenv("ORT_EXECUTION_PROVIDER")
+	if provider == "" {
+		if strings.HasPrefix(strings.ToLower(device), "cuda") {
+			provider = "cuda"
+		} else {
+			provider = "cpu"
+		}
+	}
+	if strings.EqualFold(provider, "cuda") {
 		cuda, err := ort.NewCUDAProviderOptions()
 		if err != nil {
 			return nil, fmt.Errorf("cuda provider options: %w", err)

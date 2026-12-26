@@ -178,7 +178,12 @@ type StreamEncoder struct {
 	chunks chan []byte
 	done   chan error
 	cancel chan struct{}
-	once   sync.Once
+	// once guards the kill-and-wait teardown, shared by Close and Cancel so
+	// the process is reaped exactly once. cancelOnce guards closing the cancel
+	// channel separately, so Cancel always unblocks the reader even when Close
+	// already ran and is waiting on a full chunks channel.
+	once       sync.Once
+	cancelOnce sync.Once
 }
 
 // NewStreamEncoder starts ffmpeg for the format at the given sample rate.
@@ -245,10 +250,12 @@ func (e *StreamEncoder) Close() error {
 }
 
 // Cancel kills the process and releases the reader goroutine without waiting
-// for a clean flush; used on client disconnect.
+// for a clean flush; used on client disconnect. It always closes the cancel
+// channel, even if Close already ran, so the reader never stays blocked on a
+// full chunks channel.
 func (e *StreamEncoder) Cancel() {
+	e.cancelOnce.Do(func() { close(e.cancel) })
 	e.once.Do(func() {
-		close(e.cancel)
 		_ = e.cmd.Process.Kill()
 		<-e.done
 	})
