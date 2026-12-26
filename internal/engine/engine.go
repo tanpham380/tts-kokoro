@@ -457,8 +457,20 @@ func (e *Engine) deliver(j *job) {
 			}
 			e.requeue(j)
 		case <-j.finished:
-			e.closeJob(j, nil)
-			return
+			// A chunk may have been handed to decoded just before finished
+			// closed; drain and forward it so the last chunk is never lost.
+			for {
+				select {
+				case c := <-j.decoded:
+					select {
+					case j.chunks <- c:
+					case <-j.ctx.Done():
+					}
+				default:
+					e.closeJob(j, nil)
+					return
+				}
+			}
 		}
 	}
 }
