@@ -7,8 +7,8 @@ name: Python image
 #
 #   tag py-X.Y.Z -> <image>:py-X.Y.Z-gpu and <image>:py-X.Y.Z-cpu
 #
-# The tagged commit carries the Python tree (app/, old Dockerfile) from before
-# the Go port, so the checkout of the tag is the build context.
+# The build context is the pinned pre-port commit that carries the Python
+# tree (app/, old Dockerfile); the tag only names the published image.
 #
 # Required environment secrets (environment name: DOCKERHUB_USERNAME):
 #   DOCKERHUB_USERNAME  Docker Hub account name
@@ -50,9 +50,11 @@ jobs:
             dockerfile: Dockerfile.cpu
 
     steps:
+      # The Python tree lives only in history: this is the last commit before
+      # the Go port, with app/ and the old Dockerfile at the repo root.
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.ref }}
+          ref: d3c76ce458addb57797b6ac42355fa5ac5f85ed0
 
       - name: Resolve tag
         id: tag
