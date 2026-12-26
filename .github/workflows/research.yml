@@ -70,7 +70,7 @@ jobs:
       - name: WER against offline full
         run: |
           set -o pipefail
-          pip3 install --quiet faster-whisper==1.0.3
+          pip3 install --quiet faster-whisper==1.0.3 requests
           python3 scripts/wer.py "$RUNNER_TEMP/out/ref.txt" \
             "$RUNNER_TEMP/out/offline.wav" \
             "$RUNNER_TEMP/out/win10.wav" \
