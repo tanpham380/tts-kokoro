@@ -1,2 +1,4 @@
+github.com/yalue/onnxruntime_go v1.38.1 h1:JkkL5F4d1TJQ2ew8LRptQYffBnQJWfMr2fkcTswBz7w=
+github.com/yalue/onnxruntime_go v1.38.1/go.mod h1:b4X26A8pekNb1ACJ58wAXgNKeUCGEAQ9dmACut9Sm/4=
 golang.org/x/text v0.23.0 h1:D71I7dUrlY+VX0gQShAThNGHFxZ13dGLBHQLVl1mJlY=
 golang.org/x/text v0.23.0/go.mod h1:/BLNzu4aZCJ1+kcD0DNRotWKage4q2rGVAg4o22unh4=

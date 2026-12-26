@@ -178,9 +178,11 @@ func readPTFloat32(path string) ([]float32, error) {
 	return out, nil
 }
 
-// session wraps an onnxruntime session behind inference.SessionRunner.
+// session wraps an onnxruntime dynamic session behind inference.SessionRunner.
+// The dynamic session accepts fresh tensors per call, which fits the variable
+// length of input_ids.
 type session struct {
-	s *ort.AdvancedSession
+	s *ort.DynamicAdvancedSession
 }
 
 // newSession opens the ONNX graph with explicit thread and memory-arena
@@ -188,8 +190,7 @@ type session struct {
 // returning it to the OS. ORT_INTRA_OP_THREADS, ORT_INTER_OP_THREADS and
 // ORT_CPU_ARENA override the defaults; unset means the library default.
 func newSession(path string) (*session, error) {
-	env, err := ort.NewEnvironment()
-	if err != nil {
+	if err := ort.InitializeEnvironment(); err != nil {
 		return nil, err
 	}
 	opts, err := ort.NewSessionOptions()
@@ -210,10 +211,10 @@ func newSession(path string) (*session, error) {
 			opts.SetCpuMemArena(on)
 		}
 	}
-	s, err := ort.NewAdvancedSession(env, path,
+	s, err := ort.NewDynamicAdvancedSession(path,
 		[]string{"input_ids", "ref_s", "speed"},
 		[]string{"waveform"},
-		opts, nil)
+		opts)
 	if err != nil {
 		return nil, err
 	}
@@ -234,7 +235,8 @@ func envInt(name string) int {
 	return n
 }
 
-// Run implements inference.SessionRunner.
+// Run implements inference.SessionRunner. It builds fresh tensors per call and
+// copies the waveform out before the tensors are destroyed.
 func (s *session) Run(inputIDs []int64, refS []float32, speed float32) ([]float32, error) {
 	idsT, err := ort.NewTensor(ort.NewShape(1, int64(len(inputIDs))), inputIDs)
 	if err != nil {
@@ -252,22 +254,19 @@ func (s *session) Run(inputIDs []int64, refS []float32, speed float32) ([]float3
 	}
 	defer speedT.Destroy()
 
-	outT, err := ort.NewEmptyTensor(ort.NewShape(-1))
+	outT, err := ort.NewEmptyTensor[float32](ort.NewShape(-1))
 	if err != nil {
 		return nil, err
 	}
 	defer outT.Destroy()
 
 	if err := s.s.Run(
-		[]ort.TensorValue{idsT, refT, speedT},
-		[]ort.TensorValue{outT},
+		[]ort.Value{idsT, refT, speedT},
+		[]ort.Value{outT},
 	); err != nil {
 		return nil, err
 	}
-	data, ok := outT.GetData().([]float32)
-	if !ok {
-		return nil, fmt.Errorf("waveform output is %T, want []float32", outT.GetData())
-	}
+	data := outT.GetData()
 	// Copy out: the tensor is destroyed after Run returns.
 	out := make([]float32, len(data))
 	copy(out, data)

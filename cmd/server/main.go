@@ -40,7 +40,7 @@ func run() error {
 	}))
 	slog.SetDefault(log)
 
-	backendName := getenvOr("BACKEND", "fake")
+	backendName := getenvOr("BACKEND", defaultBackend())
 	decoder, phonemizer, err := buildBackend(backendName, cfg.ModelPath)
 	if err != nil {
 		return err
@@ -77,6 +77,8 @@ func run() error {
 		Addr:              fmt.Sprintf("%s:%d", cfg.Host, cfg.Port),
 		Handler:           api.New(eng, api.Settings{ServedModelName: cfg.ServedModelName, ModelPath: cfg.ModelPath, APIKey: cfg.APIKey, CORSOrigins: cfg.CORSOrigins, Log: log}).Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
+		// No WriteTimeout: it would cut long SSE streams mid-chunk.
+		IdleTimeout: 60 * time.Second,
 	}
 
 	errCh := make(chan error, 1)

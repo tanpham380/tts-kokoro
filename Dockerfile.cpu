@@ -1,55 +1,78 @@
 # syntax=docker/dockerfile:1
 # --------------------------------------------------------------------------- #
-# CPU image: identical to Dockerfile except DEVICE=cpu, which marks this
-# variant for CPU-only workers. The Go binary is static, so the same runtime
-# base serves both.
+# CPU image: real ONNX backend. CGO is on and the build uses -tags onnx so the
+# binary links libonnxruntime and libsea_g2p_rs and defaults to BACKEND=onnx,
+# failing fast when the model is not mounted.
+#
+# Mount the model directory at /models with kokoro_vi.onnx, config.json,
+# sea_g2p.bin and voicepacks/.
 # --------------------------------------------------------------------------- #
 
 ARG GO_VERSION=1.27
+ARG ORT_VERSION=1.20.1
 
 # --------------------------------------------------------------------------- #
 # Stage 1: Builder
 # --------------------------------------------------------------------------- #
 FROM golang:${GO_VERSION} AS builder
 
-WORKDIR /src
+ARG ORT_VERSION
+ARG DEBIAN_FRONTEND=noninteractive
 
+# onnxruntime CPU: headers for cgo, shared lib for linking.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates curl tar \
+    && curl -fsSL "https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VERSION}/onnxruntime-linux-x64-${ORT_VERSION}.tgz" \
+        | tar -xz -C /usr/local --strip-components=1 --wildcards '*/lib/*' '*/include/*' \
+    && rm -rf /var/lib/apt/lists/*
+
+# sea-g2p C ABI: header and shared library supplied by the operator under
+# docker/sea-g2p/ (libsea_g2p_rs.so + sea_g2p.h).
+COPY docker/sea-g2p/ /opt/sea-g2p/
+
+WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 
 COPY cmd ./cmd
 COPY internal ./internal
 
-RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/server ./cmd/server
+ENV CGO_ENABLED=1 \
+    CGO_CFLAGS="-I/usr/local/include -I/opt/sea-g2p" \
+    CGO_LDFLAGS="-L/usr/local/lib -L/opt/sea-g2p -lonnxruntime -lseag2p_rs"
+RUN go build -tags onnx -trimpath -ldflags="-s -w" -o /out/server ./cmd/server
 
 # --------------------------------------------------------------------------- #
 # Stage 2: Runtime
 # --------------------------------------------------------------------------- #
 FROM debian:bookworm-slim AS runtime
 
+ARG ORT_VERSION
 ARG DEBIAN_FRONTEND=noninteractive
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        ca-certificates \
-        curl \
-        ffmpeg \
+        ca-certificates curl ffmpeg \
     && rm -rf /var/lib/apt/lists/*
 
-WORKDIR /app
+COPY --from=builder /usr/local/lib/libonnxruntime.so* /usr/local/lib/
+COPY --from=builder /opt/sea-g2p/libsea_g2p_rs.so* /usr/local/lib/
+RUN ldconfig
 
+WORKDIR /app
 COPY --from=builder /out/server /server
 
 ENV HOST=0.0.0.0 \
     PORT=8880 \
-    MODEL_PATH=contextboxai/Kokoro-Vietnamese \
+    MODEL_PATH=/models \
     SERVED_MODEL_NAME=Kokoro-Vietnamese \
     DEFAULT_VOICE=diem_trinh \
     DEVICE=cpu \
     PRELOAD=true \
     LOG_LEVEL=info \
-    BACKEND=fake
+    BACKEND=onnx
 
-VOLUME ["/cache/huggingface"]
+# The model directory is mounted here, not baked in.
+VOLUME ["/models"]
 
 HEALTHCHECK --interval=30s --timeout=10s --start-period=30s --retries=5 \
     CMD curl -fsS http://127.0.0.1:${PORT}/ready || exit 1
