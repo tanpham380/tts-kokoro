@@ -211,6 +211,21 @@ func newSession(path string) (*session, error) {
 			opts.SetCpuMemArena(on)
 		}
 	}
+	// CUDA execution provider when asked for. A failure here is fatal: the
+	// server must not silently fall back to CPU when cuda was requested.
+	if strings.EqualFold(os.Getenv("ORT_EXECUTION_PROVIDER"), "cuda") {
+		cuda, err := ort.NewCUDAProviderOptions()
+		if err != nil {
+			return nil, fmt.Errorf("cuda provider options: %w", err)
+		}
+		defer cuda.Destroy()
+		if err := cuda.Update(map[string]string{"device_id": strconv.Itoa(envInt("ORT_CUDA_DEVICE_ID"))}); err != nil {
+			return nil, fmt.Errorf("cuda provider update: %w", err)
+		}
+		if err := opts.AppendExecutionProviderCUDA(cuda); err != nil {
+			return nil, fmt.Errorf("append cuda provider: %w", err)
+		}
+	}
 	s, err := ort.NewDynamicAdvancedSession(path,
 		[]string{"input_ids", "ref_s", "speed"},
 		[]string{"waveform"},

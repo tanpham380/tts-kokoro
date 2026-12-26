@@ -69,7 +69,8 @@ ENV HOST=0.0.0.0 \
     DEVICE=cpu \
     PRELOAD=true \
     LOG_LEVEL=info \
-    BACKEND=onnx
+    BACKEND=onnx \
+    ORT_EXECUTION_PROVIDER=cpu
 
 # The model directory is mounted here, not baked in.
 VOLUME ["/models"]

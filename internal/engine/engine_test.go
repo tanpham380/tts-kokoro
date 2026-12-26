@@ -192,8 +192,8 @@ func TestFitSplitsOverLimitAtClauseBreaks(t *testing.T) {
 		t.Fatalf("fit returned %d pieces for a 600-char chunk", len(got))
 	}
 	for _, piece := range got {
-		if len(piece) > MaxPhonemes {
-			t.Errorf("piece of %d chars still over the limit", len(piece))
+		if len(piece.text) > MaxPhonemes {
+			t.Errorf("piece of %d chars still over the limit", len(piece.text))
 		}
 	}
 	// The stream must decode every piece instead of failing.

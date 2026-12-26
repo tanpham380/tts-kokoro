@@ -187,8 +187,12 @@ func normalizeLanguage(v string) string {
 }
 
 func parseSpeech(r *http.Request, servedModel, modelPath string, maxChars int) (*speechRequest, *apiError) {
-	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	body, err := io.ReadAll(http.MaxBytesReader(nil, r.Body, 1<<20))
 	if err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			return nil, newError(http.StatusRequestEntityTooLarge, "payload_too_large", "", "request body exceeds 1MB")
+		}
 		return nil, newError(http.StatusBadRequest, "bad_body", "", err.Error())
 	}
 	var req speechRequest

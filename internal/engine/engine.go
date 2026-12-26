@@ -81,12 +81,20 @@ type Settings struct {
 	SeamTrimRMS      float32
 }
 
+// piece is one decoded chunk with its phonemes precomputed in prepare, so the
+// worker never calls the phonemizer a second time.
+type piece struct {
+	text     string
+	phonemes string
+	err      error
+}
+
 // job is one prepared request moving through the chunk scheduler. A job holds
 // at most one chunk in flight at a time: the worker decodes chunk k, hands it to
 // the delivery goroutine, and only when the client has taken it does the job
 // re-enter the round-robin for chunk k+1.
 type job struct {
-	plan     []string // chunk texts, already normalized and fit
+	plan     []piece // chunk texts with phonemes, already normalized and fit
 	voice    string
 	speed    float64
 	deadline time.Time
@@ -240,7 +248,7 @@ func (e *Engine) prepare(req Request) (*job, error) {
 		return nil, errors.New("speed must be between 0.25 and 4.0")
 	}
 	clean := text.Normalize(req.Text, req.Language)
-	var plan []string
+	var plan []piece
 	for _, group := range e.groups(clean) {
 		plan = append(plan, e.fit(group, 0)...)
 	}
@@ -381,11 +389,12 @@ func (e *Engine) runChunk(j *job) {
 		e.complete(j, nil, err)
 		return
 	}
-	phonemes, err := e.phonemizer.Phonemize(j.plan[j.next])
-	if err != nil {
-		e.complete(j, nil, err)
+	p := j.plan[j.next]
+	if p.err != nil {
+		e.complete(j, nil, p.err)
 		return
 	}
+	phonemes := p.phonemes
 	if phonemes == "" {
 		e.complete(j, nil, nil)
 		return
@@ -538,10 +547,10 @@ func (e *Engine) finish(produced int, seconds float64, ok bool) {
 
 // fit splits a chunk until each piece phonemizes under the decoder limit,
 // cutting at clause breaks longest-pause-first. It gives up at maxFitDepth.
-func (e *Engine) fit(chunk string, depth int) []string {
+func (e *Engine) fit(chunk string, depth int) []piece {
 	phonemes, err := e.phonemizer.Phonemize(chunk)
 	if err != nil || len(phonemes) <= MaxPhonemes || depth >= maxFitDepth {
-		return []string{chunk}
+		return []piece{{text: chunk, phonemes: phonemes, err: err}}
 	}
 	cutoff := len(chunk) / 2
 	splitAt := 0
@@ -557,7 +566,7 @@ func (e *Engine) fit(chunk string, depth int) []string {
 	}
 	head, tail := strings.TrimSpace(chunk[:splitAt]), strings.TrimSpace(chunk[splitAt:])
 	if head == "" || tail == "" {
-		return []string{chunk}
+		return []piece{{text: chunk, phonemes: phonemes, err: err}}
 	}
 	return append(e.fit(head, depth+1), e.fit(tail, depth+1)...)
 }

@@ -65,7 +65,8 @@ ENV HOST=0.0.0.0 \
     DEVICE=cuda \
     PRELOAD=true \
     LOG_LEVEL=info \
-    BACKEND=onnx
+    BACKEND=onnx \
+    ORT_EXECUTION_PROVIDER=cuda
 
 VOLUME ["/models"]
 
