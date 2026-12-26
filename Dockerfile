@@ -11,7 +11,9 @@
 # --------------------------------------------------------------------------- #
 
 ARG GO_VERSION=1.27
-ARG ORT_VERSION=1.20.1
+# yalue/onnxruntime_go v1.38.1 calls GetApi(31), so the runtime must be
+# onnxruntime 1.31.x (1.20.1 only supports API versions up to 20).
+ARG ORT_VERSION=1.31.1
 ARG CUDA=12.6.1
 ARG SEA_G2P_VERSION=0.13.0
 
@@ -26,7 +28,7 @@ ARG DEBIAN_FRONTEND=noninteractive
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates curl tar \
-    && curl -fsSL "https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VERSION}/onnxruntime-linux-x64-gpu-${ORT_VERSION}.tgz" \
+    && curl -fsSL "https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VERSION}/onnxruntime-linux-x64-gpu_cuda12-${ORT_VERSION}.tgz" \
         | tar -xz -C /usr/local --strip-components=1 --wildcards '*/lib/*' '*/include/*' \
     && rm -rf /var/lib/apt/lists/*
 

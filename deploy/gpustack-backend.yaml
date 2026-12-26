@@ -1,53 +1,45 @@
 # GPUStack custom inference backend for Kokoro-Vietnamese TTS Server.
 #
-# Import it on the GPUStack Inference Backends page ("Add Backend" -> paste YAML)
-# after pushing or building the container image. The backend_name must end with "-custom".
+# Import it on the GPUStack Inference Backends page ("Add Backend" -> paste YAML).
 #
-# Two versions are declared so the same backend serves both worker profiles:
-#   version 1.0.0      framework cuda  -> scheduled onto GPU workers (NVIDIA CUDA)
-#   version 1.0.0-cpu  framework cpu   -> scheduled onto CPU-only workers
+# Two stacks, one backend:
+#   version 1.0.5      framework cuda -> GPU workers, original Python server
+#                      (torch cu126, image py-1.0.0-gpu)
+#   version 1.0.5-cpu  framework cpu  -> CPU workers, Go ONNX server
+#                      (image v1.05-cpu, onnxruntime 1.31.1)
 #
 # How GPUStack orchestrates this:
 #   backend_name:      Kokoro-TTS-Vietnamese-custom (ends with -custom)
-#   health_check_path: /health (or /ready)
-#   run_command:       appended to ENTRYPOINT ["kokoro-vi-server"], with {{model_path}},
-#                      {{model_name}}, {{port}} and {{worker_ip}} substituted at deploy time.
+#   health_check_path: /ready (200 only once the model is loaded)
+#   run_command:       appended to the image ENTRYPOINT with {{model_path}},
+#                      {{model_name}}, {{port}} and {{worker_ip}} substituted.
 #   image_name:        fully qualified docker image name or local tag.
 
 backend_name: Kokoro-TTS-Vietnamese-custom
-default_version: "1.0.0"
-health_check_path: /health
+default_version: "1.0.5"
+health_check_path: /ready
 description: >-
   Kokoro-Vietnamese OpenAI-compatible Text-To-Speech (TTS) server supporting 14
-  Vietnamese voicepacks, audio streaming (SSE and chunked raw bytes), speed adjustment,
-  and multi-format audio encoding (MP3, WAV, Opus, AAC, FLAC, PCM).
+  Vietnamese voicepacks, audio streaming (SSE and chunked raw bytes), speed
+  adjustment, and multi-format audio encoding (MP3, WAV, Opus, AAC, FLAC, PCM).
 default_env:
   PRELOAD: "true"
   WARMUP: "true"
   HF_HOME: /cache/huggingface
   LOG_LEVEL: info
   DEFAULT_VOICE: diem_trinh
-  # Optional:
-  # API_KEY: "sk-..."     # Require Bearer token on requests
-  # MAX_CONCURRENCY: "1"  # Concurrent forward passes
-  # MAX_QUEUE: "256"      # Max waiting queue before 503
 version_configs:
-  "1.0.0":
-    # Built and pushed by GitLab CI to the container registry:
-    #   registry.gitlab.huongnghiepaau.com/dev/tts-koroko:latest-gpu
-    #   registry.gitlab.huongnghiepaau.com/dev/tts-koroko/tts-kokoro-server:latest-gpu
-    image_name: registry.gitlab.huongnghiepaau.com/dev/tts-koroko:latest-gpu
+  "1.0.5":
+    # GPU: original Python server, torch cu126. Built by .github/workflows/python-image.yml
+    # from the py-1.0.0 tag.
+    image_name: phamthanhtanlop92/tts-kokoro-vie:py-1.0.0-gpu
     custom_framework: cuda
     run_command: >-
-      --model-path {{model_path}}
-      --served-model-name {{model_name}}
-      --host {{worker_ip}}
-      --port {{port}}
-  "1.0.0-cpu":
-    # Built and pushed by GitLab CI:
-    #   registry.gitlab.huongnghiepaau.com/dev/tts-koroko:latest-cpu
-    #   registry.gitlab.huongnghiepaau.com/dev/tts-koroko/tts-kokoro-server:latest-cpu
-    image_name: registry.gitlab.huongnghiepaau.com/dev/tts-koroko:latest-cpu
+      --model-path {{model_path}} --served-model-name {{model_name}}
+      --host {{worker_ip}} --port {{port}}
+  "1.0.5-cpu":
+    # CPU: Go server, onnxruntime 1.31.1 CPU build, no batching by default.
+    image_name: phamthanhtanlop92/tts-kokoro-vie:v1.05-cpu
     custom_framework: cpu
     env:
       DEVICE: cpu
@@ -55,7 +47,25 @@ version_configs:
       MAX_QUEUE: "256"
       QUEUE_TIMEOUT: "60"
     run_command: >-
-      --model-path {{model_path}}
-      --served-model-name {{model_name}}
-      --host {{worker_ip}}
-      --port {{port}}
+      --model-path {{model_path}} --served-model-name {{model_name}}
+      --host {{worker_ip}} --port {{port}}
+  "1.0.4":
+    # Rollback: Go server on GPU (onnxruntime path).
+    image_name: phamthanhtanlop92/tts-kokoro-vie:v1.04-gpu
+    custom_framework: cuda
+    env:
+      BATCH_MAX_SIZE: "8"
+      MAX_CONCURRENCY: "8"
+    run_command: >-
+      --model-path {{model_path}} --served-model-name {{model_name}}
+      --host {{worker_ip}} --port {{port}}
+  "1.0.4-cpu":
+    # Rollback: Go server on CPU.
+    image_name: phamthanhtanlop92/tts-kokoro-vie:v1.04-cpu
+    custom_framework: cpu
+    env:
+      DEVICE: cpu
+      MAX_CONCURRENCY: "1"
+    run_command: >-
+      --model-path {{model_path}} --served-model-name {{model_name}}
+      --host {{worker_ip}} --port {{port}}
