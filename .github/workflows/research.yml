@@ -61,14 +61,15 @@ jobs:
             "$RUNNER_TEMP/streamwin" -model "$RUNNER_TEMP/models" -out "$RUNNER_TEMP/out" \
             -windows "${{ inputs.windows }}" | tee "$RUNNER_TEMP/measure.txt"
 
+      - uses: actions/setup-python@v5
+        with:
+          # The runner's default 3.14 has no binary PyAV wheel for the
+          # faster-whisper pin; 3.11 does.
+          python-version: '3.11'
+
       - name: WER against offline full
         run: |
           set -o pipefail
-          # faster-whisper 1.0.3 builds PyAV from source; the runner needs the
-          # libav headers for that build.
-          sudo apt-get update -qq && sudo apt-get install -y -qq \
-            libavformat-dev libavcodec-dev libavdevice-dev libavutil-dev \
-            libavfilter-dev libswscale-dev libswresample-dev
           pip3 install --quiet faster-whisper==1.0.3
           python3 scripts/wer.py "$RUNNER_TEMP/out/ref.txt" \
             "$RUNNER_TEMP/out/offline.wav" \
