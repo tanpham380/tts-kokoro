@@ -40,11 +40,16 @@ type Settings struct {
 	Speed            float64
 	MaxTextChars     int
 	MaxConcurrency   int
+	MaxActiveJobs    int
 	MaxQueue         int
 	QueueTimeout     time.Duration
 	SynthesisTimeout time.Duration
 	CacheMaxEntries  int
 	CacheMaxBytes    int
+	SeamFade         bool
+	SeamTrim         bool
+	SeamFadeMs       int
+	SeamTrimRMS      float64
 	SampleRate       int
 	LogLevel         string
 }
@@ -65,11 +70,16 @@ func FromEnv() Settings {
 		Speed:            getenvFloat("SPEED", DefaultSpeed),
 		MaxTextChars:     getenvInt("MAX_TEXT_CHARS", DefaultMaxTextChars),
 		MaxConcurrency:   getenvInt("MAX_CONCURRENCY", DefaultMaxConc),
+		MaxActiveJobs:    getenvInt("MAX_ACTIVE_JOBS", 0),
 		MaxQueue:         getenvInt("MAX_QUEUE", DefaultMaxQueue),
 		QueueTimeout:     time.Duration(getenvInt("QUEUE_TIMEOUT", 60)) * time.Second,
 		SynthesisTimeout: time.Duration(getenvInt("SYNTHESIS_TIMEOUT", 300)) * time.Second,
 		CacheMaxEntries:  getenvInt("CACHE_MAX_ENTRIES", DefaultCacheEntries),
 		CacheMaxBytes:    getenvInt("CACHE_MAX_BYTES", DefaultCacheBytes),
+		SeamFade:         getenvFlag("SEAM_FADE", false),
+		SeamTrim:         getenvFlag("SEAM_TRIM", false),
+		SeamFadeMs:       getenvInt("SEAM_FADE_MS", 4),
+		SeamTrimRMS:      getenvFloat("SEAM_TRIM_RMS", 0.001),
 		SampleRate:       getenvInt("SAMPLE_RATE", DefaultSampleRate),
 		LogLevel:         getenv("LOG_LEVEL", "info"),
 	}

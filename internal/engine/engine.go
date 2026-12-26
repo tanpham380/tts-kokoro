@@ -69,14 +69,22 @@ type Settings struct {
 	Warmup           bool
 	MaxTextChars     int
 	MaxConcurrency   int
+	MaxActiveJobs    int
 	MaxQueue         int
 	QueueTimeout     time.Duration
 	SynthesisTimeout time.Duration
 	CacheMaxEntries  int
 	CacheMaxBytes    int
+	SeamFade         bool
+	SeamTrim         bool
+	SeamFadeMs       int
+	SeamTrimRMS      float32
 }
 
-// job is one prepared request waiting for or holding a decode slot.
+// job is one prepared request moving through the chunk scheduler. A job holds
+// at most one chunk in flight at a time: the worker decodes chunk k, hands it to
+// the delivery goroutine, and only when the client has taken it does the job
+// re-enter the round-robin for chunk k+1.
 type job struct {
 	plan     []string // chunk texts, already normalized and fit
 	voice    string
@@ -85,6 +93,15 @@ type job struct {
 	ctx      context.Context
 	chunks   chan Chunk
 	errs     chan error
+
+	decoded  chan Chunk    // worker -> delivery, one decoded chunk
+	finished chan struct{} // closed when the job is done or failed
+	next     int           // index of the next chunk to decode
+	inflight bool          // a worker is decoding this job's chunk
+	produced int           // samples decoded so far
+	started  time.Time     // when the job was admitted
+	err      error         // first error, if any
+	done     bool          // finished closed; job must not be picked again
 }
 
 // waiter pairs a queued job with the channel that admits it.
@@ -101,9 +118,12 @@ type Engine struct {
 	cache      *cache.AudioCache
 
 	schedMu sync.Mutex
-	waiting []*waiter
-	shed    int // waiters that timed out and still hold a queue slot
-	running int
+	cond    *sync.Cond
+	active  []*job    // admitted jobs competing for a decode worker
+	waiting []*waiter // admitted-later jobs waiting for an active slot
+	rr      int       // round-robin cursor over active
+	stopped bool      // workers exit when set
+	shed    int       // waiters that timed out and still hold a queue slot
 
 	loadMu      sync.Mutex
 	loaded      bool
@@ -115,8 +135,10 @@ type Engine struct {
 
 	draining bool
 
-	mu      sync.Mutex
-	maxQueued int
+	seam SeamOptions
+
+	mu                          sync.Mutex
+	maxQueued                   int
 	requests, succeeded, failed int64
 	synthSeconds, audioSeconds  float64
 }
@@ -129,12 +151,30 @@ func New(s Settings, decoder inference.Decoder, phonemizer inference.Phonemizer)
 	if s.MaxConcurrency < 1 {
 		s.MaxConcurrency = 1
 	}
-	return &Engine{
+	if s.MaxActiveJobs < 1 {
+		s.MaxActiveJobs = 4
+		if s.MaxActiveJobs < s.MaxConcurrency*4 {
+			s.MaxActiveJobs = s.MaxConcurrency * 4
+		}
+	}
+	e := &Engine{
 		settings:   s,
 		decoder:    decoder,
 		phonemizer: phonemizer,
 		cache:      cache.New(s.CacheMaxEntries, s.CacheMaxBytes),
 	}
+	e.seam = SeamOptions{
+		Fade:       s.SeamFade,
+		Trim:       s.SeamTrim,
+		FadeMs:     s.SeamFadeMs,
+		TrimRMS:    s.SeamTrimRMS,
+		SampleRate: s.SampleRate,
+	}
+	e.cond = sync.NewCond(&e.schedMu)
+	for i := 0; i < s.MaxConcurrency; i++ {
+		go e.worker()
+	}
+	return e
 }
 
 // Chunk is one decoded piece of audio.
@@ -166,6 +206,8 @@ func (e *Engine) Stream(ctx context.Context, req Request) (<-chan Chunk, <-chan 
 		}
 		j.chunks, j.errs = chunks, errs
 		j.ctx = ctx
+		j.decoded = make(chan Chunk, 1)
+		j.finished = make(chan struct{})
 		if err := e.submit(ctx, j); err != nil {
 			close(chunks)
 			errs <- err
@@ -206,25 +248,22 @@ func (e *Engine) prepare(req Request) (*job, error) {
 	return j, nil
 }
 
-// submit queues the job and waits for admission.
+// submit admits the job or queues it and waits for admission. Admission is
+// bounded by MaxActiveJobs plus MaxQueue; past that the request is shed with a
+// 503 and a Retry-After hint. A job that times out in the queue frees its slot.
 func (e *Engine) submit(ctx context.Context, j *job) error {
 	e.schedMu.Lock()
 	if e.draining {
 		e.schedMu.Unlock()
 		return &BusyError{Message: "the server is shutting down and is not accepting new requests", Code: "server_shutting_down", RetryAfter: 5}
 	}
-	if e.settings.MaxQueue == 0 {
-		if e.running >= e.settings.MaxConcurrency {
-			hint := e.retryHintLocked()
-			e.schedMu.Unlock()
-			return &BusyError{Message: "the server is busy: maximum concurrency reached and queueing is disabled", Code: "server_busy", RetryAfter: hint}
-		}
-		e.running++
+	if len(e.active) < e.settings.MaxActiveJobs {
+		e.admitLocked(j)
 		e.schedMu.Unlock()
-		go e.run(j)
+		e.cond.Signal()
 		return nil
 	}
-	if len(e.waiting)+e.shed >= e.settings.MaxQueue {
+	if len(e.waiting) >= e.settings.MaxQueue {
 		hint := e.retryHintLocked()
 		e.schedMu.Unlock()
 		return &BusyError{Message: "the synthesis queue is full; retry shortly", Code: "server_busy", RetryAfter: hint}
@@ -235,7 +274,6 @@ func (e *Engine) submit(ctx context.Context, j *job) error {
 		e.maxQueued = len(e.waiting)
 	}
 	e.schedMu.Unlock()
-	e.pump()
 
 	timer := time.NewTimer(e.settings.QueueTimeout)
 	defer timer.Stop()
@@ -256,6 +294,28 @@ func (e *Engine) submit(ctx context.Context, j *job) error {
 	}
 }
 
+// admitLocked moves a job into the active set, starts its decode deadline and
+// its delivery goroutine. It is the only place a job gains a decode budget.
+func (e *Engine) admitLocked(j *job) {
+	if e.settings.SynthesisTimeout > 0 {
+		j.deadline = time.Now().Add(e.settings.SynthesisTimeout)
+	}
+	j.started = time.Now()
+	e.active = append(e.active, j)
+	go e.deliver(j)
+}
+
+// promoteLocked moves the head of the waiting list into the active set when a
+// slot frees, so queued requests are not starved by long ones.
+func (e *Engine) promoteLocked() {
+	for len(e.waiting) > 0 && len(e.active) < e.settings.MaxActiveJobs {
+		w := e.waiting[0]
+		e.waiting = e.waiting[1:]
+		e.admitLocked(w.j)
+		close(w.ch)
+	}
+}
+
 func (e *Engine) removeWaiter(w *waiter) {
 	for i, x := range e.waiting {
 		if x == w {
@@ -265,68 +325,190 @@ func (e *Engine) removeWaiter(w *waiter) {
 	}
 }
 
-// pump admits waiting jobs FCFS while a decode slot is free.
-func (e *Engine) pump() {
-	e.schedMu.Lock()
-	defer e.schedMu.Unlock()
-	for e.running < e.settings.MaxConcurrency && len(e.waiting) > 0 {
-		w := e.waiting[0]
-		e.waiting = e.waiting[1:]
-		e.running++
-		go e.run(w.j)
-		close(w.ch)
+// worker is one decode slot. It blocks on the condition until an active job has
+// a chunk ready, then decodes exactly one chunk and reports the result. Workers
+// are the only owners of the decode path.
+func (e *Engine) worker() {
+	for {
+		e.schedMu.Lock()
+		var j *job
+		for {
+			if e.stopped {
+				e.schedMu.Unlock()
+				return
+			}
+			if j = e.pickLocked(); j != nil {
+				break
+			}
+			e.cond.Wait()
+		}
+		e.schedMu.Unlock()
+		e.runChunk(j)
 	}
 }
 
-// run decodes one admitted job and releases its slot. The deadline starts at
-// admission, not at queue entry: queue wait must not eat the decode budget.
-func (e *Engine) run(j *job) {
-	if e.settings.SynthesisTimeout > 0 {
-		j.deadline = time.Now().Add(e.settings.SynthesisTimeout)
+// pickLocked chooses the next job to decode one chunk of. It prefers a job whose
+// next chunk is chunk 0, a just-admitted request, to protect first-audio
+// latency, then round-robins the rest so no active job starves.
+func (e *Engine) pickLocked() *job {
+	for _, j := range e.active {
+		if !j.inflight && !j.done && j.next == 0 {
+			j.inflight = true
+			return j
+		}
 	}
-	started := time.Now()
-	produced := 0
-	err := e.decode(j, &produced)
-	e.schedMu.Lock()
-	e.running--
-	e.shed = 0 // a finished request sweeps the timed-out waiters
-	e.schedMu.Unlock()
-	e.pump()
-	e.finish(produced, time.Since(started).Seconds(), err == nil)
-	close(j.chunks)
-	if err != nil {
-		j.errs <- err
-	}
-	close(j.errs)
-}
-
-func (e *Engine) decode(j *job, produced *int) error {
-	for _, piece := range j.plan {
-		if !j.deadline.IsZero() && time.Now().After(j.deadline) {
-			return &BusyError{Message: "synthesis exceeded the deadline", Code: "synthesis_timeout", RetryAfter: e.retryHint()}
-		}
-		phonemes, err := e.phonemizer.Phonemize(piece)
-		if err != nil {
-			return err
-		}
-		if phonemes == "" {
-			continue
-		}
-		if len(phonemes) > MaxPhonemes {
-			return fmt.Errorf("phoneme sequence of %d exceeds the decoder limit of %d", len(phonemes), MaxPhonemes)
-		}
-		samples, err := e.decoder.Decode(context.Background(), phonemes, inference.DecodeOptions{Voice: j.voice, Speed: j.speed})
-		if err != nil {
-			return err
-		}
-		*produced += len(samples)
-		select {
-		case j.chunks <- Chunk{Samples: samples}:
-		case <-j.ctx.Done():
-			return j.ctx.Err()
+	for i := 0; i < len(e.active); i++ {
+		idx := (e.rr + i) % len(e.active)
+		j := e.active[idx]
+		if !j.inflight && !j.done {
+			e.rr = (idx + 1) % len(e.active)
+			j.inflight = true
+			return j
 		}
 	}
 	return nil
+}
+
+// runChunk decodes exactly one chunk of j and reports the result. It never
+// blocks on the client: the decoded chunk is handed to the job's delivery
+// goroutine, so a slow streaming client parks the job, not the worker.
+func (e *Engine) runChunk(j *job) {
+	if !j.deadline.IsZero() && time.Now().After(j.deadline) {
+		e.complete(j, nil, &BusyError{Message: "synthesis exceeded the deadline", Code: "synthesis_timeout", RetryAfter: e.retryHint()})
+		return
+	}
+	if err := j.ctx.Err(); err != nil {
+		e.complete(j, nil, err)
+		return
+	}
+	phonemes, err := e.phonemizer.Phonemize(j.plan[j.next])
+	if err != nil {
+		e.complete(j, nil, err)
+		return
+	}
+	if phonemes == "" {
+		e.complete(j, nil, nil)
+		return
+	}
+	if len(phonemes) > MaxPhonemes {
+		e.complete(j, nil, fmt.Errorf("phoneme sequence of %d exceeds the decoder limit of %d", len(phonemes), MaxPhonemes))
+		return
+	}
+	samples, err := e.decoder.Decode(context.Background(), phonemes, inference.DecodeOptions{Voice: j.voice, Speed: j.speed})
+	if err != nil {
+		e.complete(j, nil, err)
+		return
+	}
+	e.complete(j, samples, nil)
+}
+
+// complete records the outcome of one chunk. On success it advances the job and
+// hands the chunk to delivery; on the last chunk or an error it retires the job
+// and promotes a waiter. The delivery goroutine is the only owner of the job's
+// channels, so nothing else closes them.
+func (e *Engine) complete(j *job, samples []float32, err error) {
+	e.schedMu.Lock()
+	j.inflight = false
+	if err != nil {
+		j.err = err
+		j.done = true
+		e.retireLocked(j)
+		close(j.finished)
+		e.promoteLocked()
+		e.cond.Signal()
+		e.schedMu.Unlock()
+		return
+	}
+	j.produced += len(samples)
+	j.next++
+	select {
+	case j.decoded <- Chunk{Samples: samples}:
+	default:
+	}
+	// The job leaves the active set as soon as its chunk is handed to delivery,
+	// so no worker can start chunk k+1 before chunk k reached the client. The
+	// delivery goroutine requeues it after the handoff.
+	e.retireLocked(j)
+	if j.next >= len(j.plan) {
+		j.done = true
+		close(j.finished)
+		e.promoteLocked()
+	}
+	e.cond.Signal()
+	e.schedMu.Unlock()
+}
+
+// deliver is the single owner of a job's chunks and errs channels. It forwards
+// decoded chunks to the client in order and closes the channels exactly once,
+// whether the job finished, failed or was cancelled mid-stream.
+func (e *Engine) deliver(j *job) {
+	for {
+		select {
+		case c, ok := <-j.decoded:
+			if !ok {
+				e.closeJob(j, nil)
+				return
+			}
+			select {
+			case j.chunks <- c:
+			case <-j.ctx.Done():
+				e.closeJob(j, j.ctx.Err())
+				return
+			}
+			e.requeue(j)
+		case <-j.finished:
+			e.closeJob(j, nil)
+			return
+		}
+	}
+}
+
+// closeJob hands the error, if any, to the client and closes the job's channels
+// once, then records the request statistics. The error is passed in so the
+// delivery goroutine never writes j.err outside the scheduler lock.
+func (e *Engine) closeJob(j *job, err error) {
+	if err == nil {
+		err = j.err
+	}
+	if err != nil {
+		j.errs <- err
+	}
+	close(j.chunks)
+	close(j.errs)
+	e.schedMu.Lock()
+	produced := j.produced
+	e.schedMu.Unlock()
+	e.finish(produced, time.Since(j.started).Seconds(), err == nil)
+}
+
+// requeue makes a job eligible for its next chunk after its previous chunk was
+// handed to the client. It is a no-op once the job is retired or still decoding.
+func (e *Engine) requeue(j *job) {
+	e.schedMu.Lock()
+	defer e.schedMu.Unlock()
+	if j.inflight || j.done || j.next >= len(j.plan) {
+		return
+	}
+	for _, x := range e.active {
+		if x == j {
+			return
+		}
+	}
+	e.active = append(e.active, j)
+	e.cond.Signal()
+}
+
+// retireLocked removes a finished job from the active set.
+func (e *Engine) retireLocked(j *job) {
+	for i, x := range e.active {
+		if x == j {
+			e.active = append(e.active[:i], e.active[i+1:]...)
+			if i < e.rr {
+				e.rr--
+			}
+			return
+		}
+	}
 }
 
 func (e *Engine) finish(produced int, seconds float64, ok bool) {
@@ -437,14 +619,15 @@ func (e *Engine) Synthesize(ctx context.Context, req Request, format string, sam
 	if cached := e.cache.Get(key); cached != nil {
 		return audioPCM16ToFloat(cached), nil
 	}
-	var all []float32
+	var got []Chunk
 	chunks, errs := e.Stream(ctx, req)
 	for chunk := range chunks {
-		all = append(all, chunk.Samples...)
+		got = append(got, chunk)
 	}
 	if err := <-errs; err != nil {
 		return nil, err
 	}
+	all := e.SeamJoin(got)
 	e.cache.Put(key, audioFloatToPCM16(all))
 	return all, nil
 }
@@ -546,11 +729,16 @@ func (e *Engine) LoadInBackground() {
 	}()
 }
 
-// BeginShutdown stops accepting new work. In-flight requests finish.
+// BeginShutdown stops accepting new work and wakes the workers so they exit.
+// In-flight requests finish.
 func (e *Engine) BeginShutdown() {
 	e.loadMu.Lock()
 	e.draining = true
 	e.loadMu.Unlock()
+	e.schedMu.Lock()
+	e.stopped = true
+	e.cond.Broadcast()
+	e.schedMu.Unlock()
 }
 
 func (e *Engine) requireReady() error {
@@ -578,6 +766,11 @@ func (e *Engine) CacheEnabled() bool { return e.cache.Enabled() }
 
 // SampleRateOf reports the model's output rate.
 func (e *Engine) SampleRateOf() int { return e.settings.SampleRate }
+
+// SeamFadeOn reports whether the streaming path should fade each chunk head at
+// the seam. It is false by default, keeping streaming byte-identical to the
+// decoder output.
+func (e *Engine) SeamFadeOn() bool { return e.seam.Fade }
 
 // MaxTextChars reports the input limit enforced by the API layer.
 func (e *Engine) MaxTextChars() int { return e.settings.MaxTextChars }
@@ -635,7 +828,17 @@ func (e *Engine) Metrics() map[string]any {
 		"synth_seconds_total": round3(e.synthSeconds),
 		"realtime_factor":     round4(rtf),
 		"rtf":                 round4(rtf),
+		"dropped_phonemes":    e.droppedPhonemes(),
 	}
+}
+
+// droppedPhonemes reports the decoder's dropped-phoneme counter when the
+// decoder exposes one, so the metric works with the fake and the real backend.
+func (e *Engine) droppedPhonemes() int64 {
+	if c, ok := e.decoder.(inference.DroppedPhonemeCounter); ok {
+		return c.DroppedPhonemes()
+	}
+	return 0
 }
 
 // Prometheus renders the counters in the text exposition format. Only
@@ -674,6 +877,7 @@ func (e *Engine) Prometheus() string {
 	metric("kokoro_cache_misses_total", "counter", "Audio cache misses.", float64(stats.Misses))
 	metric("kokoro_cache_entries", "gauge", "Entries currently in the audio cache.", float64(stats.Entries))
 	metric("kokoro_cache_bytes", "gauge", "Bytes currently held by the audio cache.", float64(stats.Bytes))
+	metric("kokoro_dropped_phonemes_total", "counter", "IPA runes the vocab filter dropped, excluding whitespace.", float64(e.droppedPhonemes()))
 	return strings.Join(lines, "\n") + "\n"
 }
 

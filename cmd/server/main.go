@@ -57,11 +57,16 @@ func run() error {
 		Warmup:           cfg.Warmup,
 		MaxTextChars:     cfg.MaxTextChars,
 		MaxConcurrency:   cfg.MaxConcurrency,
+		MaxActiveJobs:    cfg.MaxActiveJobs,
 		MaxQueue:         cfg.MaxQueue,
 		QueueTimeout:     cfg.QueueTimeout,
 		SynthesisTimeout: cfg.SynthesisTimeout,
 		CacheMaxEntries:  cfg.CacheMaxEntries,
 		CacheMaxBytes:    cfg.CacheMaxBytes,
+		SeamFade:         cfg.SeamFade,
+		SeamTrim:         cfg.SeamTrim,
+		SeamFadeMs:       cfg.SeamFadeMs,
+		SeamTrimRMS:      float32(cfg.SeamTrimRMS),
 	}, decoder, phonemizer)
 
 	if cfg.Preload {

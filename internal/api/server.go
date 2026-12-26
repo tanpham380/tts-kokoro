@@ -250,10 +250,10 @@ func checkModel(requested, servedModel, modelPath string) *apiError {
 		return nil
 	}
 	accepted := map[string]bool{
-		strings.ToLower(servedModel): true,
-		strings.ToLower(modelPath):   true,
+		strings.ToLower(servedModel):                                  true,
+		strings.ToLower(modelPath):                                    true,
 		strings.ToLower(path.Base(strings.TrimRight(modelPath, "/"))): true,
-		"tts-1":   true,
+		"tts-1":    true,
 		"tts-1-hd": true,
 	}
 	if !accepted[strings.ToLower(strings.TrimSpace(requested))] {
@@ -349,7 +349,12 @@ func (s *Server) streamSpeech(w http.ResponseWriter, r *http.Request, engReq eng
 			_, _ = w.Write(audio.WAVStreamingHeader(s.eng.SampleRateOf()))
 			flusher.Flush()
 		}
+		first := true
 		for chunk := range chunks {
+			if !first && s.eng.SeamFadeOn() {
+				chunk = s.eng.SeamFadeIn(chunk)
+			}
+			first = false
 			if _, err := w.Write(audio.ToPCM16LE(chunk.Samples)); err != nil {
 				return
 			}

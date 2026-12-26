@@ -19,7 +19,11 @@ Write plain language: short sentences, active voice, define each term on first u
 ├── rules/
 │   └── core.md                    # ONLY always-on rule: bootstrap + universal gates
 └── skills/
-    └── native-output/             # the native output contract + how to verify it
+    ├── go/                        # idiomatic Go (spf13/go-skills, adapted)
+    │   └── SKILL.md
+    ├── native-output/             # the native output contract + how to verify it
+    │   └── SKILL.md
+    └── vietnamese-text-normalization/   # normalization research: defects, alternatives, licenses
         └── SKILL.md
 ```
 
@@ -30,3 +34,10 @@ Write plain language: short sentences, active voice, define each term on first u
 | native-output.md | the contract: decoder audio reaches the client; how to prove it |
 | tts.md | frontend, chunk grouping, engine, cache, API surface |
 | go-standards.md | Go conventions for this module |
+| deploy.md | images, CI, GPUStack backend YAML, local runs, smoke test |
+
+## Design notes (`docs/`, read on demand)
+
+| File | Purpose |
+|------|---------|
+| engine-rebuild.md | the vLLM-shaped engine rebuild: what transfers, what does not, build order |

@@ -1,16 +1,19 @@
-# Keep the build context small: only pyproject.toml, README.md and app/ are
-# copied into the image, so anything else is dead weight in the build cache.
+# Keep the build context small: the Go build copies go.mod, go.sum, cmd/ and
+# internal/ only, so everything else is dead weight in the build cache.
 
 .git
+.github
 .gitignore
-.venv
-venv
-__pycache__
-*.py[cod]
-*.egg-info
+.gitlab-ci.yml
 .pytest_cache
 .ruff_cache
-.mypy_cache
+.opencode
+.agents
+docs
+deploy
+docker
+scripts
+samples
 
 # Local model caches and voicepacks must never be baked into an image.
 cache
@@ -23,7 +26,6 @@ voicepacks
 *.onnx
 
 # Fixtures and scratch audio.
-tests/audio
 *.wav
 *.mp3
 *.flac
@@ -31,15 +33,12 @@ tests/audio
 *.webm
 !samples/*.wav
 
-docker
-deploy
-scripts
-tests
-# NOTE: README.md must stay in the context: the Dockerfile copies it because
-# pyproject.toml declares `readme = "README.md"`, and setuptools reads it when
-# building the wheel inside the image.
 Dockerfile
 Dockerfile.*
+docker-compose.yaml
+README.md
+AGENTS.md
+pyproject.toml
 .env
 .env.*
 *.log

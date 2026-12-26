@@ -30,10 +30,6 @@ concurrency:
 env:
   REGISTRY: docker.io
   IMAGE: phamthanhtanlop92/tts-kokoro-vie
-  CUDA: '12.6.1'
-  PYTHON_VERSION: '3.11'
-  TORCH_INDEX_GPU: https://download.pytorch.org/whl/cu126
-  TORCH_INDEX_CPU: https://download.pytorch.org/whl/cpu
 
 jobs:
   test:
@@ -42,20 +38,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-go@v5
         with:
-          python-version: '3.11'
-          cache: pip
+          go-version: '1.27'
 
-      # The suite is designed to run without torch, the model, or a GPU.
-      - name: Install
-        run: pip install -e ".[test]"
+      # The suite runs with the fake backend: no ONNX, no cgo, no model.
+      - name: Build
+        run: go build ./...
 
-      - name: Pytest
-        run: python -m pytest -q
+      - name: Vet
+        run: go vet ./...
 
-      - name: Ruff
-        run: ruff check app tests
+      - name: Test
+        run: go test ./...
 
   build:
     name: Build ${{ matrix.variant }}
@@ -70,10 +65,8 @@ jobs:
         include:
           - variant: gpu
             dockerfile: Dockerfile
-            torch_index: https://download.pytorch.org/whl/cu126
           - variant: cpu
             dockerfile: Dockerfile.cpu
-            torch_index: https://download.pytorch.org/whl/cpu
 
     steps:
       - uses: actions/checkout@v4
@@ -109,10 +102,6 @@ jobs:
           tags: |
             ${{ env.REGISTRY }}/${{ env.IMAGE }}:${{ steps.tag.outputs.value }}-${{ matrix.variant }}
             ${{ env.REGISTRY }}/${{ env.IMAGE }}:latest-${{ matrix.variant }}
-          build-args: |
-            CUDA=${{ env.CUDA }}
-            PYTHON_VERSION=${{ env.PYTHON_VERSION }}
-            TORCH_INDEX=${{ matrix.torch_index }}
           cache-from: type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE }}-cache:buildx-${{ matrix.variant }}
           cache-to: type=registry,mode=max,ref=${{ env.REGISTRY }}/${{ env.IMAGE }}-cache:buildx-${{ matrix.variant }}
           labels: |
@@ -141,8 +130,8 @@ jobs:
 
             | Variant | Tag | Also tagged |
             |---|---|---|
-            | GPU (CUDA ${{ env.CUDA }}, torch cu126) | `${{ env.IMAGE }}:${{ github.ref_name }}-gpu` | `latest-gpu` |
-            | CPU (torch cpu) | `${{ env.IMAGE }}:${{ github.ref_name }}-cpu` | `latest-cpu` |
+            | GPU (DEVICE=cuda) | `${{ env.IMAGE }}:${{ github.ref_name }}-gpu` | `latest-gpu` |
+            | CPU (DEVICE=cpu) | `${{ env.IMAGE }}:${{ github.ref_name }}-cpu` | `latest-cpu` |
 
             ## GPUStack
 

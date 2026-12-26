@@ -30,7 +30,10 @@ go test -race ./...   # before finishing engine or API changes
 | Always-on bootstrap + universal gates | `.agents/rules/core.md` |
 | Native output contract | `docs/rules/native-output.md` |
 | Frontend, chunk grouping, engine, cache, API | `docs/rules/tts.md` |
-| Go standards | `docs/rules/go-standards.md` |
+| Go standards | `docs/rules/go-standards.md` + skill `.agents/skills/go/` |
+| Images, CI, GPUStack backend YAML, local runs | `docs/rules/deploy.md` |
+| Engine rebuild design: what transfers from vLLM, build order | `docs/engine-rebuild.md` |
+| Normalization research: defects, alternatives, licenses | skill `.agents/skills/vietnamese-text-normalization/` |
 | `.agents/` index | `.agents/README.md` |
 | Agent profile | `.agents/agents/tts.md` |
 | Python original (semantics reference) | `../tts-kokoro/` main branch |

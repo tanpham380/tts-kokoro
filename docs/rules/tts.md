@@ -15,10 +15,10 @@ The Go server: Vietnamese TTS, OpenAI-compatible API, one decode path behind a c
 - Pipeline: normalize → split into sentences → group → phonemize → decode → concatenate.
 - **Chunk grouping.** The first sentence decodes alone (first-audio latency = one decoder launch). Later sentences accumulate until the next would exceed `ChunkTargetPhonemes` (200), then the group decodes as one launch.
 - **Phoneme fitting.** A group over the decoder limit (510 phonemes) is split recursively at clause breaks (`; , : — -` and space, longest pause first, depth ≤ 8). It is never rejected and never truncated.
-- **Concurrency gate.** A semaphore of `MaxConcurrency` slots plus a bounded queue (`MaxQueue`). Over the cap: `503` with `Retry-After`. A whole-request deadline (`SynthesisTimeout`) fails with `503`. A waiter that times out keeps its queue slot until the next successful acquire sweeps it, so a burst of timeouts cannot starve the next arrival.
+- **Chunk-level scheduler.** Admission is bounded by `MaxActiveJobs` (jobs interleaved at once, default `max(4, MaxConcurrency*4)`) plus `MaxQueue`; over that: `503` with `Retry-After`. `MaxConcurrency` workers each decode exactly one chunk at a time. A job holds at most one chunk in flight: after chunk `k` is handed to its delivery goroutine the job leaves the active set and only re-enters the round-robin when the client has taken chunk `k`. Chunk 0 of a just-admitted job is picked first to protect first-audio latency, then round-robin so no job starves. The deadline (`SynthesisTimeout`) starts at admission, not at queue entry. The delivery goroutine is the single owner of a job's `chunks`/`errs` channels, so cancellation mid-stream closes them exactly once.
 - **Retry hint.** `Retry-After` on a 503 is the observed mean decode time, clamped to 1..60 seconds.
 - **Draining.** `BeginShutdown` refuses new work with `503 server_shutting_down`; in-flight requests finish.
-- **Native output.** Chunks join with plain concatenation. No crossfade, no gain, no peak filter (see `native-output.md`).
+- **Native output.** Chunks join with plain concatenation by default. Opt-in seam smoothing (`SeamFade`, `SeamTrim`) is recorded in `native-output.md`.
 
 ## Cache (`internal/cache/`)
 
@@ -52,7 +52,9 @@ The Go server: Vietnamese TTS, OpenAI-compatible API, one decode path behind a c
 ## Inference (`internal/inference/`)
 
 - `Decoder.Decode(ctx, phonemes, opts)` and `Phonemizer.Phonemize(text)` are the only model boundaries.
-- `Fake` serves tests. The ONNX backend lives behind the `onnx` build tag (kokoro_vi.onnx: input_ids, ref_s, speed in; waveform out).
+- `Fake` and `FakePhonemizer` serve tests. The real backend is `ONNXBackend` (`onnx.go`), built for `contextboxai/Kokoro-Vietnamese`: `input_ids` int64 `[[0,*ids,0]]` (out-of-vocab runes dropped, error past 512), `ref_s` float32 `[1,256]` = `voicepack[min(len(phonemes),rows)-1]`, `speed` scalar, output `waveform`. The session runner lives in `cmd/server/onnx_runtime.go` behind the `onnx` tag.
+- The phonemizer is `SeaG2pPhonemizer` (cgo, behind the `onnx` tag): it calls the sea-g2p C ABI, the engine the upstream vig2p wrapper and VieNeu-TTS use, on the `sea_g2p.bin` dictionary, so Vietnamese keeps English code-switching. The IPA-to-model rewrite is the `SeaG2pAdapter` data table. `EspeakPhonemizer` stays as the single-language fallback.
+- `internal/engine/pool.go` (sample arena + free list) and `internal/engine/chunkcache.go` (decoded chunks keyed by `sha256(voice|speed|phonemes)`, LRU + refcount) are built and tested but not yet wired; see `docs/engine-rebuild.md` for the measurements that gate wiring.
 
 ## Tests
 
