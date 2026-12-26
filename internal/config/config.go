@@ -23,6 +23,10 @@ const (
 	DefaultSynthTimeout = 300 * time.Second
 	DefaultCacheEntries = 256
 	DefaultCacheBytes   = 256 * 1024 * 1024
+	// DefaultBatchMaxSize is 1: the CPU path runs every decode alone, with no
+	// queue and no batch goroutine. GPU deployments raise it to group
+	// concurrent decodes into one graph launch per length bucket.
+	DefaultBatchMaxSize = 1
 )
 
 // Settings is the server configuration.
@@ -46,6 +50,7 @@ type Settings struct {
 	SynthesisTimeout time.Duration
 	CacheMaxEntries  int
 	CacheMaxBytes    int
+	BatchMaxSize     int
 	SeamFade         bool
 	SeamTrim         bool
 	SeamFadeMs       int
@@ -76,6 +81,7 @@ func FromEnv() Settings {
 		SynthesisTimeout: time.Duration(getenvInt("SYNTHESIS_TIMEOUT", 300)) * time.Second,
 		CacheMaxEntries:  getenvInt("CACHE_MAX_ENTRIES", DefaultCacheEntries),
 		CacheMaxBytes:    getenvInt("CACHE_MAX_BYTES", DefaultCacheBytes),
+		BatchMaxSize:     getenvInt("BATCH_MAX_SIZE", DefaultBatchMaxSize),
 		SeamFade:         getenvFlag("SEAM_FADE", false),
 		SeamTrim:         getenvFlag("SEAM_TRIM", false),
 		SeamFadeMs:       getenvInt("SEAM_FADE_MS", 4),

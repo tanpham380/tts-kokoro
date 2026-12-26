@@ -43,8 +43,10 @@ import (
 // newONNX loads the model from modelPath and returns the decoder and its
 // phonemizer. The phonemizer is pure Go (vig2p rules plus the English
 // dictionary), and the normalizer dictionary sea_g2p.bin is opened from the
-// model directory or SEA_G2P_DICT.
-func newONNX(modelPath string) (inference.Decoder, inference.Phonemizer, error) {
+// model directory or SEA_G2P_DICT. batchMax above 1 wraps the backend in the
+// length-bucketed batch decoder; batchMax 1 (the default) keeps the zero-
+// overhead single-row path.
+func newONNX(modelPath string, batchMax int) (inference.Decoder, inference.Phonemizer, error) {
 	backend, err := loadBackend(modelPath)
 	if err != nil {
 		return nil, nil, err
@@ -59,7 +61,7 @@ func newONNX(modelPath string) (inference.Decoder, inference.Phonemizer, error) 
 	if err := text.SetDict(dict); err != nil {
 		return nil, nil, err
 	}
-	return backend, inference.NewVig2pPhonemizer(), nil
+	return inference.NewBatchDecoder(backend, backend.BatchRunner(), batchMax), inference.NewVig2pPhonemizer(), nil
 }
 
 func loadBackend(modelPath string) (*inference.ONNXBackend, error) {
@@ -279,5 +281,80 @@ func (s *session) Run(inputIDs []int64, refS []float32, speed float32) ([]float3
 	// Copy out: the tensor is destroyed after Run returns.
 	out := make([]float32, len(data))
 	copy(out, data)
+	return out, nil
+}
+
+// BatchSize implements inference.BatchSessionRunner. The exported graph has a
+// dynamic batch dimension, so any number of equal-length rows runs in one
+// call; the capacity is capped at the position limit's row budget.
+func (s *session) BatchSize() int { return 64 }
+
+// RunBatch implements inference.BatchSessionRunner: one graph call per group
+// of equal padded length. Each row's waveform is trimmed of the trailing
+// silence the padding introduced, so callers see exactly the unbatched audio.
+// If the batched tensors are rejected (a static batch-1 graph), it falls back
+// to one Run per row.
+func (s *session) RunBatch(inputIDs [][]int64, refS [][]float32, speeds []float32) ([][]float32, error) {
+	n := len(inputIDs)
+	if n == 0 {
+		return nil, nil
+	}
+	width := len(inputIDs[0])
+	flatIDs := make([]int64, 0, n*width)
+	flatRef := make([]float32, 0, n*inference.StyleDim)
+	for i := range inputIDs {
+		flatIDs = append(flatIDs, inputIDs[i]...)
+		flatRef = append(flatRef, refS[i]...)
+	}
+	idsT, err := ort.NewTensor(ort.NewShape(int64(n), int64(width)), flatIDs)
+	if err != nil {
+		return s.runBatchFallback(inputIDs, refS, speeds)
+	}
+	defer idsT.Destroy()
+	refT, err := ort.NewTensor(ort.NewShape(int64(n), inference.StyleDim), flatRef)
+	if err != nil {
+		return s.runBatchFallback(inputIDs, refS, speeds)
+	}
+	defer refT.Destroy()
+	speedT, err := ort.NewTensor(ort.NewShape(int64(n)), speeds)
+	if err != nil {
+		return s.runBatchFallback(inputIDs, refS, speeds)
+	}
+	defer speedT.Destroy()
+
+	outT, err := ort.NewEmptyTensor[float32](ort.NewShape(int64(n), -1))
+	if err != nil {
+		return s.runBatchFallback(inputIDs, refS, speeds)
+	}
+	defer outT.Destroy()
+
+	if err := s.s.Run([]ort.Value{idsT, refT, speedT}, []ort.Value{outT}); err != nil {
+		return s.runBatchFallback(inputIDs, refS, speeds)
+	}
+	data := outT.GetData()
+	stride := len(data) / n
+	out := make([][]float32, n)
+	for i := range out {
+		row := data[i*stride : (i+1)*stride]
+		end := len(row)
+		for end > 0 && row[end-1] == 0 {
+			end--
+		}
+		out[i] = make([]float32, end)
+		copy(out[i], row[:end])
+	}
+	return out, nil
+}
+
+// runBatchFallback runs the rows one at a time when the batched call fails.
+func (s *session) runBatchFallback(inputIDs [][]int64, refS [][]float32, speeds []float32) ([][]float32, error) {
+	out := make([][]float32, len(inputIDs))
+	for i := range inputIDs {
+		row, err := s.Run(inputIDs[i], refS[i], speeds[i])
+		if err != nil {
+			return nil, err
+		}
+		out[i] = row
+	}
 	return out, nil
 }

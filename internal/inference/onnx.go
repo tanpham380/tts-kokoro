@@ -71,6 +71,16 @@ type ONNXBackend struct {
 // dropped so far. It implements DroppedPhonemeCounter for the metrics layer.
 func (b *ONNXBackend) DroppedPhonemes() int64 { return b.dropped.Load() }
 
+// BatchRunner returns the session as a batch runner when the session supports
+// one, so the batch layer can group concurrent decodes. It returns nil for a
+// session that only runs single rows.
+func (b *ONNXBackend) BatchRunner() BatchSessionRunner {
+	if br, ok := b.session.(BatchSessionRunner); ok {
+		return br
+	}
+	return nil
+}
+
 // NewONNXBackend builds a backend from already-loaded model parts. The real
 // loader (config.json vocab + voicepacks/*.pt + the onnxruntime session) is
 // in onnx_runtime.go; tests inject a fake SessionRunner and hand-made tables.

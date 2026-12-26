@@ -11,6 +11,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -41,7 +42,7 @@ func run() error {
 	slog.SetDefault(log)
 
 	backendName := getenvOr("BACKEND", defaultBackend())
-	decoder, phonemizer, err := buildBackend(backendName, cfg.ModelPath)
+	decoder, phonemizer, err := buildBackend(backendName, cfg.ModelPath, cfg.BatchMaxSize)
 	if err != nil {
 		return err
 	}
@@ -100,7 +101,11 @@ func run() error {
 		eng.BeginShutdown()
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		return srv.Shutdown(ctx)
+		err := srv.Shutdown(ctx)
+		if c, ok := decoder.(io.Closer); ok {
+			c.Close()
+		}
+		return err
 	}
 }
 
@@ -117,6 +122,7 @@ func applyFlags(cfg *config.Settings) {
 		apiKey     = flag.String("api-key", "", "require a bearer token on every request when set")
 		maxConc    = flag.Int("max-concurrency", 0, "decodes allowed to run at once")
 		maxQueue   = flag.Int("max-queue", 0, "requests permitted to wait for a queue slot")
+		batchMax   = flag.Int("batch-max-size", 0, "max rows per batched graph launch; 1 disables batching (default 1)")
 		logLevel   = flag.String("log-level", "", "debug, info, warning or error")
 		cors       = flag.String("cors-origins", "", "comma-separated list (default *)")
 		preload    = flag.Bool("preload", false, "load the model during startup rather than on the first request")
@@ -149,6 +155,9 @@ func applyFlags(cfg *config.Settings) {
 	}
 	if *maxQueue != 0 {
 		cfg.MaxQueue = *maxQueue
+	}
+	if *batchMax != 0 {
+		cfg.BatchMaxSize = *batchMax
 	}
 	if *logLevel != "" {
 		cfg.LogLevel = *logLevel
@@ -185,12 +194,12 @@ func splitList(v string) []string {
 	return out
 }
 
-func buildBackend(name, modelPath string) (inference.Decoder, inference.Phonemizer, error) {
+func buildBackend(name, modelPath string, batchMax int) (inference.Decoder, inference.Phonemizer, error) {
 	switch name {
 	case "", "fake":
 		return &inference.Fake{}, inference.FakePhonemizer{}, nil
 	case "onnx":
-		return newONNX(modelPath)
+		return newONNX(modelPath, batchMax)
 	default:
 		return nil, nil, fmt.Errorf("unknown backend %q", name)
 	}

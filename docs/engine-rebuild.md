@@ -10,11 +10,12 @@ rebuild design.
 ## Conclusion
 
 Adopt a vLLM-shaped scheduler over the existing chunk queue, a pre-allocated
-sample pool, and a phoneme-keyed chunk cache. Keep `inference.Decoder` one
-phoneme sequence per launch until a real ONNX backend proves batched launches
-pay off. The scheduler and chunk plan have landed; the real backend's I/O
-contract is built and tested; the phonemizer is pure Go vig2p and sea-g2p
-only normalizes.
+sample pool, and a phoneme-keyed chunk cache. The batch layer
+(`internal/inference/batch.go`) landed with `BATCH_MAX_SIZE` default 1: the
+CPU path keeps one phoneme sequence per launch, and GPU deployments raise the
+size to group concurrent decodes into length-bucketed launches. The scheduler
+and chunk plan have landed; the real backend's I/O contract is built and
+tested; the phonemizer is pure Go vig2p and sea-g2p only normalizes.
 
 ## The model's exact I/O contract
 
@@ -56,8 +57,10 @@ Voicepacks are `[512, 1, 256]` float32, 14 files under `voicepacks/`, about
 
 - **Cross-request batching into one forward pass.** The graph has no batch
   dimension (the dynamic axis is tokens, not batch) and `Decoder.Decode` takes
-  one sequence. Batching needs a model change the rebuild rule forbids until
-  measured.
+  one sequence. The batch layer still landed (`internal/inference/batch.go`,
+  off by default): it groups concurrent decodes into length buckets and the
+  real session's `RunBatch` falls back to one `Run` per row whenever the
+  batched tensors are rejected, so a static batch-1 graph pays nothing.
 - **Preemption and requeue.** A TTS launch is atomic and short; there is no
   partial progress to preserve.
 - **Kokoro-FastAPI's one worker per model copy.** This repo runs one decoder
