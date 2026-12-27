@@ -39,6 +39,54 @@ SAMPLE_RATE = 48000
 _SENTENCE_END = re.compile(r"(?<=[.!?…])\s+|(?<=[.!?…])$|\n+")
 
 
+def _resolve_onnx_dir(repo: str, precision: str) -> str | None:
+    """Find the ONNX graph directory inside a local model mount.
+
+    Returns the directory that holds the ONNX graph files (for example
+    ``vieneu_prefill.onnx``). Returns ``None`` when ``repo`` is not a local
+    directory or when no graph files are found.
+    """
+    if not os.path.isdir(repo):
+        return None
+    preferred = "onnx_int8" if precision == "int8" else "onnx_update"
+    fallback = "onnx_update" if precision == "int8" else "onnx_int8"
+    # Common layouts: precision subfolder, then the other subfolder, then
+    # graphs placed at the repo root, then any one-level subdir with graphs.
+    candidates = [
+        os.path.join(repo, preferred),
+        os.path.join(repo, fallback),
+        repo,
+    ]
+    try:
+        names = sorted(os.listdir(repo))
+    except OSError:
+        names = []
+    for name in names:
+        candidates.append(os.path.join(repo, name))
+    seen: set[str] = set()
+    for candidate in candidates:
+        if candidate in seen:
+            continue
+        seen.add(candidate)
+        if os.path.isfile(os.path.join(candidate, "vieneu_prefill.onnx")):
+            if (
+                os.path.basename(candidate) not in (preferred, os.path.basename(repo))
+                and os.path.basename(candidate) == fallback
+            ):
+                logger.warning(
+                    "onnx %s graphs not found; using %s from %s",
+                    preferred,
+                    os.path.basename(candidate),
+                    repo,
+                )
+            elif candidate == repo:
+                logger.info("using ONNX graphs from repo root: %s", repo)
+            elif os.path.basename(candidate) not in (preferred, fallback):
+                logger.info("using ONNX graphs from %s", candidate)
+            return candidate
+    return None
+
+
 def _build_sdk(repo: str, precision: str, device: str | None) -> Any:
     """Construct the real ``vieneu.Vieneu``. Imported lazily so tests never
     need the SDK installed.
@@ -55,14 +103,12 @@ def _build_sdk(repo: str, precision: str, device: str | None) -> Any:
     if precision == "int8":
         kwargs["precision"] = "int8"
     kwargs["max_streams"] = 16 if _is_cuda(device) else 2
-    if os.path.isdir(repo):
+    onnx_dir = _resolve_onnx_dir(repo, precision)
+    if onnx_dir is not None:
         # GPUStack mounts the model as a local directory. Without onnx_dir the
         # ONNX engine hands the path to hf_hub_download, which rejects it as a
-        # repo id; point it at the graphs inside the mount instead.
-        subfolder = "onnx_int8" if precision == "int8" else "onnx_update"
-        onnx_dir = os.path.join(repo, subfolder)
-        if os.path.isdir(onnx_dir):
-            kwargs["onnx_dir"] = onnx_dir
+        # repo id.
+        kwargs["onnx_dir"] = onnx_dir
     return Vieneu(**kwargs)
 
 

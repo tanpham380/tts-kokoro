@@ -139,14 +139,41 @@ def test_build_sdk_points_onnx_dir_at_a_local_mount(tmp_path, monkeypatch):
     monkeypatch.setitem(sys.modules, "vieneu", module)
 
     mount = tmp_path / "model"
-    (mount / "onnx_update").mkdir(parents=True)
+    onnx_update = mount / "onnx_update"
+    onnx_update.mkdir(parents=True)
+    (onnx_update / "vieneu_prefill.onnx").write_bytes(b"")
 
     vienu_module._build_sdk(str(mount), "fp32", "cpu")
     assert calls[0]["onnx_dir"] == str(mount / "onnx_update")
 
-    # No onnx_int8 folder in this mount: the int8 build falls back to the hub.
+    # No onnx_int8 folder: use the available local graphs instead of the hub.
     vienu_module._build_sdk(str(mount), "int8", "cpu")
-    assert "onnx_dir" not in calls[1]
+    assert calls[1]["onnx_dir"] == str(mount / "onnx_update")
 
     vienu_module._build_sdk("pnnbao-ump/VieNeu-TTS-v3-Turbo", "fp32", None)
     assert "onnx_dir" not in calls[2]
+
+
+def test_build_sdk_finds_graphs_at_repo_root(tmp_path, monkeypatch):
+    """Some mounted models place ONNX graph files at the repo root."""
+    import sys
+    import types
+
+    from app.backends import vieneu as vienu_module
+
+    calls: list[dict] = []
+
+    def fake_vieneu(**kwargs):
+        calls.append(kwargs)
+        return object()
+
+    module = types.ModuleType("vieneu")
+    module.Vieneu = fake_vieneu
+    monkeypatch.setitem(sys.modules, "vieneu", module)
+
+    mount = tmp_path / "model"
+    mount.mkdir()
+    (mount / "vieneu_prefill.onnx").write_bytes(b"")
+
+    vienu_module._build_sdk(str(mount), "int8", "cpu")
+    assert calls[0]["onnx_dir"] == str(mount)
