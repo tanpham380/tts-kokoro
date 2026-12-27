@@ -1,0 +1,45 @@
+# GPUStack custom inference backend for VieNeu-TTS v3 Turbo Server.
+#
+# Import it on the GPUStack Inference Backends page ("Add Backend" -> paste YAML).
+#
+# One codebase, two images:
+#   version 2.0.0      custom_framework cuda -> GPU workers, PyTorch continuous
+#                      batching (presets, clones, LoRA-trained voices)
+#   version 2.0.0-cpu  custom_framework cpu  -> CPU workers, torch-free ONNX
+#                      int8 (presets and clones; trained voices refused 503)
+#
+# GPUStack mounts the model at {{model_path}} and substitutes {{port}} and
+# {{model_name}}; the model reaches the server through the VIENEU_REPO env
+# var. /v1/models is the default health check: 503 while the model loads,
+# 200 once it is ready. Every /v1/* route also answers verbatim under the
+# Generic Proxy prefix /model/proxy/<route>/.
+backend_name: VieNeu-TTS-v3-Turbo-custom
+default_version: "2.0.0"
+health_check_path: /v1/models
+description: >-
+  VieNeu-TTS v3 Turbo OpenAI-compatible 48 kHz Vietnamese+English TTS server
+  (sea-g2p G2P, zero regex preprocessing) with batch HTTP, SSE, raw audio
+  stream, bidirectional WebSocket barge-in, and GPU LoRA training.
+default_env:
+  PRELOAD: "true"
+  HF_HOME: /cache/huggingface
+  TRAIN_DATA_DIR: /cache/train
+  LOG_LEVEL: info
+  VIENEU_REPO: "{{model_path}}"
+  SERVED_MODEL_NAME: "{{model_name}}"
+version_configs:
+  "2.0.0":
+    # GPU: PyTorch continuous batching + isolated LoRA training subprocess.
+    image_name: phamthanhtanlop92/vieneu-tts-server:v2.0.0-gpu
+    custom_framework: cuda
+    run_command: >-
+      uvicorn app.server:app --host 0.0.0.0 --port {{port}} --log-level info
+  "2.0.0-cpu":
+    # CPU: torch-free ONNX int8 runtime.
+    image_name: phamthanhtanlop92/vieneu-tts-server:v2.0.0-cpu
+    custom_framework: cpu
+    env:
+      DEVICE: cpu
+      VIENEU_PRECISION: int8
+    run_command: >-
+      uvicorn app.server:app --host 0.0.0.0 --port {{port}} --log-level info

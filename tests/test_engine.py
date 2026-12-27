@@ -1,0 +1,225 @@
+"""Tests for EngineCore: grouping, cache, backpressure, voices, native output."""
+
+import struct
+import threading
+import time
+
+import numpy as np
+import pytest
+from fakes import FakeDecoder, FakePhonemizer
+
+from app.audio import to_pcm16le
+from app.cache import CacheKey
+from app.config import RuntimeConfig, Settings
+from app.engine import TTSEngine
+from app.schemas import APIError
+from app.voices import VoiceEntry, VoiceRegistry
+
+PRESETS = [
+    ("⭐ Hải Đăng — male voice", "Hải Đăng"),
+    ("⭐ Mai Anh — female voice", "Mai Anh"),
+]
+
+
+def make_engine(tmp_path, **overrides):
+    settings = Settings(
+        model_path="fake/repo",
+        preload=False,
+        warmup=False,
+        queue_timeout=0.0,
+        synthesis_timeout=0.0,
+        max_text_chars=0,
+        cache_max_entries=8,
+        cache_max_bytes=1 << 20,
+        registry_path=str(tmp_path / "voices.json"),
+        **overrides,
+    )
+    registry = VoiceRegistry(
+        path=settings.registry_path,
+        presets=[
+            VoiceEntry(id="Hải Đăng", label="Hải Đăng"),
+            VoiceEntry(id="Mai Anh", label="Mai Anh"),
+        ],
+    )
+    runtime = RuntimeConfig.from_settings(settings)
+    decoder = FakeDecoder()
+    engine = TTSEngine(
+        settings,
+        registry=registry,
+        runtime=runtime,
+        phonemizer=FakePhonemizer(),
+        decoder_factory=lambda _settings, _entry: decoder,
+    )
+    engine.load()
+    return engine, decoder
+
+
+def test_first_sentence_decodes_alone_and_later_sentences_group(tmp_path):
+    engine, decoder = make_engine(tmp_path)
+    engine.runtime.chunk_target_phonemes = 20
+    engine.synthesize("Mot hai ba. Bon nam sau. Tam bon nam.")
+    texts = [call[0] for call in decoder.calls]
+    # First sentence alone (fast TTFA); the two 12-rune sentences exceed a
+    # 20-rune budget together, so each decodes as its own group.
+    assert texts == ["Mot hai ba.", "Bon nam sau.", "Tam bon nam."]
+
+
+def test_grouping_target_merges_later_sentences(tmp_path):
+    engine, decoder = make_engine(tmp_path)
+    engine.runtime.chunk_target_phonemes = 30
+    engine.synthesize("Mot hai ba. Bon nam sau. Tam bon nam.")
+    texts = [call[0] for call in decoder.calls]
+    assert texts == ["Mot hai ba.", "Bon nam sau. Tam bon nam."]
+
+
+def test_group_over_510_runes_splits_at_clause_breaks(tmp_path):
+    engine, decoder = make_engine(tmp_path)
+    engine.runtime.chunk_target_phonemes = 510
+    engine.synthesize("cây, " * 300)
+    texts = [call[0] for call in decoder.calls]
+    assert len(texts) > 1
+    assert all(len(text) <= 510 for text in texts)
+
+
+def test_native_output_is_plain_concatenation(tmp_path):
+    engine, decoder = make_engine(tmp_path)
+    decoder._samples = lambda text: np.array([0.0, 0.5, -0.5, 1.0], dtype=np.float32)
+    audio = engine.synthesize("Xin chào.")
+    assert np.array_equal(audio, np.array([0.0, 0.5, -0.5, 1.0], dtype=np.float32))
+    assert to_pcm16le(audio) == struct.pack("<4h", 0, 16384, -16384, 32767)
+
+
+def test_two_groups_concatenate_without_seam_processing(tmp_path):
+    engine, decoder = make_engine(tmp_path)
+    decoder._samples = lambda text: np.full(
+        2, 0.25 if text.startswith("A") else -0.25, dtype=np.float32
+    )
+    audio = engine.synthesize("A. B.")
+    assert np.array_equal(audio, np.array([0.25, 0.25, -0.25, -0.25], dtype=np.float32))
+
+
+def test_cache_round_trip(tmp_path):
+    engine, _decoder = make_engine(tmp_path)
+    key = CacheKey(
+        text="Xin chào.", voice="Hải Đăng", speed=1.0, fmt="wav", sample_rate=48000
+    )
+    assert engine.cache_get(key) is None
+    engine.cache_put(key, b"bytes")
+    assert engine.cache_get(key) == b"bytes"
+    engine.cache_clear()
+    assert engine.cache_get(key) is None
+
+
+def test_unknown_voice_is_400(tmp_path):
+    engine, _decoder = make_engine(tmp_path)
+    with pytest.raises(APIError) as exc_info:
+        engine.synthesize("Xin chào.", voice="khong-co")
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.code == "invalid_voice"
+
+
+def test_trained_voice_on_cpu_is_503_with_retry_after(tmp_path):
+    engine, _decoder = make_engine(tmp_path)
+    engine.registry.append(
+        VoiceEntry(
+            id="trained1",
+            label="Trained",
+            kind="trained",
+            device="gpu",
+            model_dir="/tmp/merged",
+        )
+    )
+    with pytest.raises(APIError) as exc_info:
+        engine.synthesize("Xin chào.", voice="trained1")
+    assert exc_info.value.status_code == 503
+    assert exc_info.value.code == "voice_requires_gpu"
+    assert exc_info.value.retry_after == 5.0
+    assert exc_info.value.headers()["Retry-After"] == "5"
+
+
+def test_backpressure_sheds_with_503_when_queue_full(tmp_path):
+    engine, decoder = make_engine(tmp_path, queue_timeout=5.0)
+    engine.runtime.max_active_jobs = 1
+    engine.runtime.max_queue = 1
+    decoder.gate = threading.Event()
+
+    holder = threading.Thread(target=engine.synthesize, args=("A.",), daemon=True)
+    holder.start()
+    assert decoder.entered.wait(2.0)
+
+    waiter = threading.Thread(target=engine.synthesize, args=("B.",), daemon=True)
+    waiter.start()
+    time.sleep(0.05)
+
+    with pytest.raises(APIError) as exc_info:
+        engine.synthesize("C.")
+    assert exc_info.value.status_code == 503
+    assert exc_info.value.code == "server_busy"
+    assert exc_info.value.retry_after >= 1.0
+
+    decoder.gate.set()
+    holder.join(timeout=5)
+    waiter.join(timeout=5)
+
+
+def test_queue_timeout_sheds_with_503(tmp_path):
+    engine, decoder = make_engine(tmp_path, queue_timeout=0.2)
+    engine.runtime.max_active_jobs = 1
+    engine.runtime.max_queue = 1
+    decoder.gate = threading.Event()
+
+    errors: list[APIError] = []
+
+    def run() -> None:
+        try:
+            engine.synthesize("B.")
+        except APIError as exc:
+            errors.append(exc)
+
+    holder = threading.Thread(target=engine.synthesize, args=("A.",), daemon=True)
+    holder.start()
+    assert decoder.entered.wait(2.0)
+    waiter = threading.Thread(target=run, daemon=True)
+    waiter.start()
+    waiter.join(timeout=5)
+
+    assert errors and errors[0].status_code == 503
+    assert errors[0].code == "server_busy"
+    decoder.gate.set()
+    holder.join(timeout=5)
+
+
+def test_draining_refuses_new_work(tmp_path):
+    engine, _decoder = make_engine(tmp_path)
+    engine.begin_shutdown()
+    with pytest.raises(APIError) as exc_info:
+        engine.synthesize("Xin chào.")
+    assert exc_info.value.status_code == 503
+    assert exc_info.value.code == "server_shutting_down"
+    assert exc_info.value.retry_after == 5.0
+
+
+def test_speed_is_clamped_to_runtime_bounds(tmp_path):
+    engine, decoder = make_engine(tmp_path)
+    engine.runtime.speed_max = 2.0
+    engine.synthesize("A.", speed=5.0)
+    engine.synthesize("B.", speed=0.01)
+    assert decoder.calls[0][2] == 2.0
+    assert decoder.calls[1][2] == 0.25
+
+
+def test_resolve_voice_order_and_aliases(tmp_path):
+    engine, _decoder = make_engine(tmp_path)
+    assert engine.resolve_voice(None).id == "Hải Đăng"
+    assert engine.resolve_voice("hải đăng").id == "Hải Đăng"
+    assert engine.resolve_voice("alloy").id == "Mai Anh"
+
+
+def test_mixed_vi_en_text_passes_untouched(tmp_path):
+    engine, decoder = make_engine(tmp_path)
+    text = "Tôi làm việc tại Google ở Hà Nội với team kỹ sư."
+    engine.synthesize(text)
+    # NFC only: nothing stripped, nothing re-tagged.
+    assert decoder.calls[0][0] == text
+    assert engine.phonemizer.dropped_words == 0
+    assert engine.metrics()["dropped_words_total"] == 0

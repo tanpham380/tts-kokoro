@@ -1,0 +1,80 @@
+# Two profiles:
+#
+#   docker compose --profile cpu up       # CPU-only host, port 8881
+#   docker compose --profile gpu up       # NVIDIA GPU host, port 8882
+#
+# The CPU service builds Dockerfile.cpu (torch-free ONNX, int8); the GPU
+# service builds Dockerfile (CUDA torch). Both keep the HF cache and the
+# training storage on named volumes so restarts do not re-download weights.
+
+x-common: &common
+  build:
+    context: ..
+    dockerfile: Dockerfile
+  image: vieneu-tts-server:2.0.0
+  volumes:
+    - hf-cache:/cache/huggingface
+    - train-data:/cache/train
+  environment:
+    VIENEU_REPO: pnnbao-ump/VieNeu-TTS-v3-Turbo
+    SERVED_MODEL_NAME: VieNeu-TTS-v3-Turbo
+    PRELOAD: "true"
+    LOG_LEVEL: ${LOG_LEVEL:-info}
+  restart: unless-stopped
+  healthcheck:
+    test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8880/ready"]
+    interval: 30s
+    timeout: 10s
+    start_period: 180s
+    retries: 5
+
+services:
+  vieneu-tts-server-cpu:
+    <<: *common
+    build:
+      context: ..
+      dockerfile: Dockerfile.cpu
+    image: vieneu-tts-server:cpu
+    container_name: vieneu-tts-server-cpu
+    ports:
+      - "8881:8880"
+    environment:
+      DEVICE: cpu
+      VIENEU_PRECISION: int8
+      VIENEU_REPO: pnnbao-ump/VieNeu-TTS-v3-Turbo
+      SERVED_MODEL_NAME: VieNeu-TTS-v3-Turbo
+      PRELOAD: "true"
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+    deploy:
+      resources:
+        limits:
+          memory: 4G
+
+  vieneu-tts-server-gpu:
+    <<: *common
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: vieneu-tts-server:gpu
+    profiles: ["gpu"]
+    container_name: vieneu-tts-server-gpu
+    ports:
+      - "8882:8880"
+    environment:
+      DEVICE: cuda
+      VIENEU_PRECISION: fp32
+      VIENEU_REPO: pnnbao-ump/VieNeu-TTS-v3-Turbo
+      SERVED_MODEL_NAME: VieNeu-TTS-v3-Turbo
+      PRELOAD: "true"
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+volumes:
+  hf-cache: {}
+  train-data: {}

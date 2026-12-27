@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VieNeu TTS — Studio</title>
+<style>
+  :root { color-scheme: light dark; --bg:#101418; --card:#1a2027; --ink:#e8edf2; --mut:#93a1b0; --acc:#4f8cff; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:15px/1.5 system-ui, sans-serif; background:var(--bg); color:var(--ink); }
+  header { padding:14px 20px; border-bottom:1px solid #2a323c; display:flex; gap:12px; align-items:center; }
+  header h1 { font-size:17px; margin:0; }
+  header .sp { flex:1; }
+  main { display:grid; grid-template-columns:300px 1fr 320px; gap:14px; padding:14px 20px; }
+  @media (max-width:1000px){ main { grid-template-columns:1fr; } }
+  section { background:var(--card); border-radius:10px; padding:14px; }
+  h2 { font-size:13px; text-transform:uppercase; letter-spacing:.06em; color:var(--mut); margin:0 0 10px; }
+  label { display:block; font-size:12px; color:var(--mut); margin:8px 0 3px; }
+  input, select, textarea, button { width:100%; font:inherit; color:var(--ink); background:#12171d;
+    border:1px solid #2a323c; border-radius:7px; padding:7px 9px; }
+  textarea { min-height:84px; resize:vertical; }
+  button { cursor:pointer; background:var(--acc); border-color:var(--acc); color:#fff; margin-top:10px; }
+  button.ghost { background:transparent; color:var(--ink); }
+  ul { list-style:none; margin:0; padding:0; max-height:340px; overflow:auto; }
+  ul li { display:flex; gap:8px; align-items:center; padding:6px 4px; border-bottom:1px solid #232b34; }
+  ul li span { flex:1; }
+  ul li button { width:auto; margin:0; padding:3px 10px; font-size:12px; }
+  .row { display:flex; gap:8px; }
+  .row > * { flex:1; }
+  pre { background:#12171d; border-radius:7px; padding:8px; font-size:12px; overflow:auto; max-height:260px; }
+  .mut { color:var(--mut); font-size:12px; }
+  audio { width:100%; margin-top:8px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>VieNeu TTS Studio</h1>
+  <span class="mut" id="status">—</span>
+  <span class="sp"></span>
+  <input id="api-key" type="password" placeholder="API key (nếu cần)" style="max-width:200px">
+</header>
+<main>
+  <section>
+    <h2>Giọng nói</h2>
+    <ul id="voice-list"></ul>
+    <audio id="preview" controls hidden></audio>
+  </section>
+  <section>
+    <h2>Tổng hợp</h2>
+    <form id="synth-form">
+      <label>Văn bản</label>
+      <textarea id="synth-text">Xin chào, đây là kiểm tra giọng nói tiếng Việt.</textarea>
+      <div class="row">
+        <div><label>Giọng</label><select id="synth-voice"></select></div>
+        <div><label>Tốc độ</label><input id="synth-speed" type="number" step="0.05" min="0.25" max="4" value="1"></div>
+        <div><label>Định dạng</label><select id="synth-format">
+          <option>mp3</option><option>wav</option><option>flac</option><option>opus</option><option>aac</option><option>pcm</option>
+        </select></div>
+      </div>
+      <label><input id="synth-stream" type="checkbox" style="width:auto"> Stream (SSE, phát trực tiếp)</label>
+      <button type="submit">Tổng hợp</button>
+      <button type="button" class="ghost" id="synth-stop" hidden>Dừng</button>
+    </form>
+    <audio id="player" controls hidden></audio>
+    <p class="mut" id="synth-info"></p>
+  </section>
+  <section>
+    <h2> Huấn luyện giọng</h2>
+    <form id="train-form">
+      <label>Tên giọng</label><input id="train-name" required>
+      <label>Clip âm thanh (nhiều file, 3–15 s mỗi clip)</label>
+      <input id="train-files" type="file" accept="audio/*" multiple required>
+      <label>Bản chép (mỗi dòng một clip, theo thứ tự)</label>
+      <textarea id="train-texts" required></textarea>
+      <button type="submit">Gửi huấn luyện</button>
+    </form>
+    <p class="mut" id="train-status"></p>
+    <h2 style="margin-top:14px">Cấu hình</h2>
+    <form id="config-form">
+      <div class="row">
+        <div><label>chunk_target_phonemes</label><input name="chunk_target_phonemes" type="number"></div>
+        <div><label>max_queue</label><input name="max_queue" type="number"></div>
+      </div>
+      <div class="row">
+        <div><label>speed_max</label><input name="speed_max" type="number" step="0.05"></div>
+        <div><label>train_wer_max</label><input name="train_wer_max" type="number" step="0.01"></div>
+      </div>
+      <button type="submit">Lưu cấu hình</button>
+    </form>
+    <p class="mut" id="config-status"></p>
+    <h2 style="margin-top:14px">Nhật ký hoạt động</h2>
+    <pre id="activity"></pre>
+  </section>
+</main>
+<script src="/ui/static/app.js"></script>
+</body>
+</html>

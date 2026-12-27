@@ -1,0 +1,243 @@
+"""The VieNeu-TTS v3 Turbo backend: phonemizer and decoder.
+
+Two pieces, both behind the protocols in :mod:`app.protocols`:
+
+* :class:`VieNeuPhonemizer` wraps sea-g2p to count runes per text chunk for
+  the scheduler's grouping. The decoder receives the **text** chunk, because
+  the SDK phonemizes internally and auto-batches its own internal chunks.
+* :class:`VieNeuDecoder` holds one ``vieneu.Vieneu(mode="v3turbo",
+  backbone_repo=...)`` per loaded model: the base model, plus one per trained
+  voice directory. Output is 48 kHz float32; speed is passed to the SDK.
+
+sea-g2p detects Vi/En language boundaries inside mixed text on its own, so
+nothing here strips or re-tags English spans.
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+import threading
+from collections.abc import Iterator
+from typing import Any
+
+import numpy as np
+
+from ..protocols import Phonemizer
+
+logger = logging.getLogger("vieneu_server.backends.vieneu")
+
+#: The v3 Turbo backbone emits 48 kHz float32. Fixed for the whole server.
+SAMPLE_RATE = 48000
+
+#: Sentence terminators the splitter breaks on. The terminator stays with the
+#: sentence it ends.
+_SENTENCE_END = re.compile(r"(?<=[.!?…])\s+|(?<=[.!?…])$|\n+")
+
+
+def _build_sdk(repo: str, precision: str, device: str | None) -> Any:
+    """Construct the real ``vieneu.Vieneu``. Imported lazily so tests never
+    need the SDK installed.
+
+    ``max_streams`` is the continuous-batching slot count of the stream
+    scheduler: 16 on CUDA (measured: 8 streams ~135 ms, 16 ~200 ms TTFA),
+    2 on CPU/ONNX where the engine runs sequentially anyway.
+    """
+    from vieneu import Vieneu
+
+    kwargs: dict[str, Any] = {"mode": "v3turbo", "backbone_repo": repo}
+    if device and device.lower() not in ("auto", ""):
+        kwargs["device"] = device
+    if precision == "int8":
+        kwargs["precision"] = "int8"
+    kwargs["max_streams"] = 16 if _is_cuda(device) else 2
+    return Vieneu(**kwargs)
+
+
+def _is_cuda(device: str | None) -> bool:
+    """True when the decoder will run on CUDA (explicit or auto-detected)."""
+    if device:
+        return device.lower().startswith("cuda")
+    try:
+        import torch
+
+        return torch.cuda.is_available()
+    except Exception:  # pragma: no cover - torch missing means CPU
+        return False
+
+
+class VieNeuPhonemizer:
+    """sea-g2p rune counting for the scheduler's chunk grouping.
+
+    ``phonemize`` returns the input text unchanged plus its rune count, so the
+    engine can group sentences by phoneme budget while the decoder still
+    receives text (the SDK phonemizes internally). English spans are left to
+    sea-g2p's automatic Vi/En detection; nothing is stripped or re-tagged.
+    """
+
+    def __init__(self, factory: Any | None = None) -> None:
+        #: Callable returning a sea-g2p pipeline; injected in tests.
+        self._factory = factory or _default_pipeline
+        self._pipeline: Any = None
+        self._lock = threading.Lock()
+        #: Words that produced no phonemes at all, per the SDK's own report.
+        self.dropped_words = 0
+
+    def _g2p(self) -> Any:
+        with self._lock:
+            if self._pipeline is None:
+                self._pipeline = self._factory()
+            return self._pipeline
+
+    def phonemize(self, text: str) -> tuple[str, int]:
+        """Return ``(text, rune_count)`` for one chunk of text.
+
+        ``dropped_words`` is measured for real: sea-g2p emits one
+        space-separated phoneme group per input word, so a word that
+        produces no group is a dropped word. The counter accumulates across
+        calls and is exported in the engine metrics.
+        """
+        runes = self._g2p().run(text, punc_norm=True)
+        words = [word for word in text.split() if word.strip()]
+        groups = [group for group in runes.split() if group.strip()]
+        dropped = len(words) - len(groups)
+        if dropped > 0:
+            with self._lock:
+                self.dropped_words += dropped
+        return text, len(runes)
+
+
+def _default_pipeline() -> Any:
+    from sea_g2p import SEAPipeline
+
+    return SEAPipeline(lang="vi")
+
+
+class VieNeuDecoder:
+    """One ``vieneu.Vieneu(mode="v3turbo")`` instance per loaded model.
+
+    The base model serves presets and clones; a trained voice gets its own
+    decoder built from its merged model directory. ``decode`` returns the
+    whole chunk; ``decode_stream`` yields the SDK's frame-level audio as it
+    is generated. Speed is passed through to the SDK's ``speed`` argument.
+    """
+
+    sample_rate = SAMPLE_RATE
+
+    def __init__(
+        self,
+        backbone_repo: str,
+        precision: str = "fp32",
+        device: str | None = None,
+        sdk: Any | None = None,
+        watermark: bool = False,
+    ) -> None:
+        self.backbone_repo = backbone_repo
+        #: Off by default: the native output contract is the decoder's raw
+        #: samples. ``VIENEU_WATERMARK=1`` opts in and the SDK stamps audio.
+        self.watermark = watermark
+        self._sdk = (
+            sdk if sdk is not None else _build_sdk(backbone_repo, precision, device)
+        )
+
+    def decode(
+        self, text: str, voice: str, speed: float, ref_audio: str | None = None
+    ) -> np.ndarray:
+        """Synthesize one text chunk into one 48 kHz float32 array.
+
+        ``speed`` is not an SDK argument on v3 Turbo (its ``**kwargs`` would
+        swallow it silently); the engine applies time-domain resampling when
+        speed != 1.0. ``max_chars=1024`` keeps each engine group one SDK
+        chunk, so the SDK does not re-split at its own 256-char boundary.
+        """
+        kwargs: dict[str, Any] = {
+            "voice": voice,
+            "apply_watermark": self.watermark,
+            "max_chars": 1024,
+        }
+        if ref_audio:
+            kwargs["ref_audio"] = ref_audio
+        audio = self._sdk.infer(text, **kwargs)
+        return np.asarray(audio, dtype=np.float32)
+
+    def decode_stream(
+        self, text: str, voice: str, speed: float, ref_audio: str | None = None
+    ) -> Iterator[np.ndarray]:
+        """Yield 48 kHz float32 chunks as the SDK generates them."""
+        kwargs: dict[str, Any] = {
+            "voice": voice,
+            "apply_watermark": self.watermark,
+            "max_chars": 1024,
+        }
+        if ref_audio:
+            kwargs["ref_audio"] = ref_audio
+        for chunk in self._sdk.infer_stream(text, **kwargs):
+            yield np.asarray(chunk, dtype=np.float32)
+
+    def decode_batch(
+        self, texts: list[str], voice: str, speed: float, ref_audio: str | None = None
+    ) -> list[np.ndarray]:
+        """Synthesize many texts in one batched call (GPU path only).
+
+        Maps to ``sdk.infer_batch``: all texts share one voice and their
+        chunks are flattened and batched together, so many short texts fill
+        the batch. On CPU/ONNX the SDK runs them sequentially anyway.
+        """
+        kwargs: dict[str, Any] = {
+            "voice": voice,
+            "apply_watermark": self.watermark,
+            "max_chars": 1024,
+        }
+        if ref_audio:
+            kwargs["ref_audio"] = ref_audio
+        results = self._sdk.infer_batch(texts, **kwargs)
+        return [np.asarray(item, dtype=np.float32) for item in results]
+
+    def close(self) -> None:
+        close = getattr(self._sdk, "close", None)
+        if close is not None:
+            close()
+
+
+def split_sentences(text: str) -> list[str]:
+    """Split normalized text into sentences, terminators attached.
+
+    Newlines also break. The frontend has already expanded numbers, dates and
+    units, so what remains is prose the splitter can trust.
+    """
+    parts = [p.strip() for p in _SENTENCE_END.split(text) if p and p.strip()]
+    return parts
+
+
+def fit_text(
+    text_chunk: str,
+    phonemizer: Phonemizer,
+    max_runes: int,
+    depth: int = 0,
+) -> list[str]:
+    """Split ``text_chunk`` until each piece is at most ``max_runes`` runes.
+
+    Cuts at clause breaks (``; , : — -`` then space), longest pause first,
+    recursion depth capped at 8. Never rejects or truncates.
+    """
+    clause_breaks = (";", ",", ":", "—", "-", " ")
+    _, runes = phonemizer.phonemize(text_chunk)
+    if runes <= max_runes or depth >= 8:
+        return [text_chunk]
+
+    cutoff = len(text_chunk) // 2
+    split_at = 0
+    for token in clause_breaks:
+        position = text_chunk.rfind(token, 0, cutoff)
+        if position > 0:
+            split_at = max(split_at, position + len(token))
+    if not split_at:
+        split_at = cutoff
+
+    head, tail = text_chunk[:split_at].strip(), text_chunk[split_at:].strip()
+    if not head or not tail:
+        return [text_chunk]
+    return [
+        *fit_text(head, phonemizer, max_runes, depth + 1),
+        *fit_text(tail, phonemizer, max_runes, depth + 1),
+    ]

@@ -1,0 +1,68 @@
+[build-system]
+requires = ["setuptools>=64", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vieneu-tts-server"
+version = "2.0.0"
+description = "OpenAI-compatible, streaming-capable Vietnamese TTS API server powered by VieNeu-TTS v3 Turbo"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "Apache-2.0" }
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.30",
+    "numpy>=1.24",
+    "soundfile>=0.12",
+    "huggingface_hub>=0.23",
+    # VieNeu-TTS v3 Turbo SDK: 48 kHz inference, sea-g2p G2P, voice registry,
+    # training helpers. Torch-free on CPU (ONNX); the GPU image adds CUDA torch.
+    "vieneu==3.9.2",
+    # Cap below 1.24: onnxruntime dropped Intel-mac wheels after 1.23, and the
+    # SDK only asks for >=1.20. Harmless on Linux, keeps dev boxes installable.
+    "onnxruntime>=1.20,<1.24",
+    # Cap below 0.63: numba 0.63+ needs llvmlite 0.46+, which has no Intel-mac
+    # wheel. librosa only asks for numba>=0.51, so this stays compatible.
+    "numba>=0.59,<0.63",
+    # train.parquet for the LoRA training pipeline.
+    "pyarrow>=14",
+    # SQLite persistence for the voice registry and training jobs.
+    "alembic>=1.13",
+    "sqlalchemy>=2.0",
+]
+
+[project.optional-dependencies]
+# GPU image: the CUDA torch build VieNeu-TTS v3 Turbo runs on. The CPU image
+# stays torch-free and uses the SDK's ONNX path.
+cuda = ["torch==2.8.0"]
+test = ["pytest>=8", "httpx>=0.27", "pytest-asyncio>=0.23", "ruff>=0.6"]
+
+[project.scripts]
+vieneu-tts-server = "app.cli:main"
+
+[project.urls]
+Model = "https://huggingface.co/pnnbao-ump/VieNeu-TTS-v3-Turbo"
+Upstream = "https://github.com/pnnbao97/VieNeu-TTS"
+
+[tool.setuptools.packages.find]
+include = ["app*", "vieneu_finetune*", "migrations*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+filterwarnings = ["ignore::DeprecationWarning"]
+asyncio_mode = "auto"
+
+[tool.ruff]
+line-length = 88
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "C4", "SIM", "RUF"]
+ignore = [
+    "E501", # long lines are handled by the formatter, not the linter
+]
+
+[tool.ruff.lint.per-file-ignores]
+# FastAPI's dependency injection is built around calls in argument defaults.
+"app/server.py" = ["B008"]
+"tests/*" = ["B008"]

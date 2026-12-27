@@ -1,0 +1,89 @@
+# Server rules (Python — VieNeu-TTS v3 Turbo)
+
+The Python TTS server: Vietnamese + English TTS powered by **VieNeu-TTS v3 Turbo** (`pnnbao-ump/VieNeu-TTS-v3-Turbo`, `vieneu==3.9.2`, 48 kHz), OpenAI-compatible API, one decode owner behind a chunk-level TTFA scheduler, deployed on GPUStack via Linux Docker images.
+
+## G2P-first frontend (no regex/TSV normalizer)
+
+- **No `app/text/` or hardcoded Vietnamese regexes/TSV tables.** All Vietnamese and English normalization (numbers, dates, currency, units, math, URLs, acronyms) and code-switching detection run inside **`sea-g2p`**, bundled with `vieneu==3.9.2`.
+- `app/` performs **only** Unicode NFC normalization (`unicodedata.normalize("NFC", text).strip()`), sentence splitting (`split_sentences`), recursive clause splitting (`fit_text`), and rune counting (`VieNeuPhonemizer`).
+- Never double-normalize text before calling `vieneu.Vieneu.infer` / `infer_stream`. Never strip or re-tag English spans (`<en>...</en>` is gone).
+- Reference `vig2p` phonology only when diagnosing pronunciation bugs; track `dropped_words` (must stay `0` on real Vietnamese and mixed Vi/En text). See skill `g2p-frontend`.
+
+## Engine (`app/engine.py`, `app/backends/vieneu.py`)
+
+- Pipeline: Unicode NFC → split into sentences → group → count runes (`sea-g2p`) → decode (`VieNeuDecoder`, 48 kHz) → concatenate (optional opt-in seam smoothing).
+- **Chunk grouping.** First sentence decodes alone (TTFA = one launch). Later sentences accumulate up to `CHUNK_TARGET_PHONEMES` (`200` runes, runtime-tunable via `/v1/config`).
+- **Phoneme fitting.** A group over `510` runes splits recursively at clause breaks (`; , : — -` then space, longest pause first, depth ≤ `8`). Never reject or truncate.
+- **Chunk-level scheduler.** Bounded by `MAX_ACTIVE_JOBS` + `MAX_QUEUE`; over cap returns `503` + `Retry-After` (clamped `1..60` s). A job holds at most one chunk in flight. Chunk 0 of a newly admitted job takes priority to protect TTFA, then round-robin prevents starvation. One delivery task owns and closes each job's stream queue.
+- **Decode retry + circuit breaker.** A transient decoder failure retries up to `DECODE_RETRIES` (2) times; after `BREAKER_FAILURES` (5) consecutive failures the breaker opens and sheds with `503` + `Retry-After` (`circuit_open`); after `BREAKER_COOLDOWN` (30 s) one half-open probe closes it again.
+- **Trained-decoder pool.** `TrainedDecoderPool` is a VRAM-bounded LRU (default `trained_pool_max=2`, hot-swappable via `PATCH /v1/config`). Eviction calls `decoder.close()` then `torch.cuda.empty_cache()` under `CAPTURE_LOCK.exclusive()` on CUDA. A decoder a request uses is refcount-pinned and never evicted mid-request.
+- **Micro-batcher.** Offline (non-streaming) GPU requests of the same voice and similar length are collected in a 20 ms window and decoded in one `sdk.infer_batch` call (`Decoder.decode_batch`). Disabled on CPU/ONNX.
+- **Speed.** The SDK has no `speed` argument on v3 Turbo. `speed == 1.0` leaves the native output untouched; `speed != 1.0` applies time-domain resampling (pitch kept) after decode (`docs/rules/native-output.md`).
+- **Draining.** On shutdown, refuse new requests with `503 server_shutting_down`; in-flight synthesis finishes; running train subprocesses are terminated.
+- **Warmup and cold start.** The model loads at startup (`PRELOAD`) and the batch engine's `warm_fused()` runs before `/ready` returns 200 (`WARMUP`); `/ready` stays `503` until warm. `COLD_START_BUDGET_SECONDS` (120) logs a warning when load exceeds it; `vieneu_warmup_seconds` exposes the warmup cost.
+- **Concurrency gate.** The SDK stream scheduler gets `max_streams=16` on CUDA and `2` on CPU/ONNX.
+- **Metrics.** Prometheus summaries `vieneu_ttfa_seconds` and `vieneu_queue_wait_seconds` (quantiles over a recent window), plus `vieneu_loop_stall_seconds` from the event-loop stall monitor.
+- **Native output.** Plain concatenation of 48 kHz samples. `apply_watermark` follows `VIENEU_WATERMARK` (default off): the native output contract is the decoder's raw samples (`docs/rules/native-output.md`).
+
+## Cache (`app/cache.py`)
+
+- Bounded LRU on both entry count and total bytes. Batch path only; streaming consumes chunks as produced.
+- Cache key includes every output-affecting field: `text`, `voice`, `speed`, `format`, `sample_rate` (`48000`), `ref_fingerprint` (blake2b of the reference audio content, or the resolved voice id), and `language`. A clone's audio is never served for a different reference.
+- Batch responses emit `X-Cache: HIT` or `X-Cache: MISS`.
+
+## Voices (`app/voices.py`, `data/voices.json`)
+
+- Three voice kinds: `preset` (25 built-in voices merged from `vieneu.list_preset_voices()`), `cloned` (3–8 s reference clip), and `trained` (LoRA fine-tune, `device: gpu`).
+- Persistence is **SQLite** (`data/vieneu.db`, table `voices`), the single source of truth. The legacy `data/voices.json` is migrated once at startup (`VoiceRegistry.migrate_json`) and then dropped; the old file is never overwritten before the migrate.
+- `data/voices.json` is data, not code. Hot reload swaps the tuple under a lock; in-flight jobs retain the voice object they resolved.
+- Cloned and trained entries carry a consent record (`consent_owner`, `consent_date`, `consent_source`); `GET /v1/voices` exposes it. Presets have none.
+- On CPU deployments, `trained` voices are listed but refused with `503` + `Retry-After`.
+- Unknown voice raises `VoiceError` → HTTP `400`.
+
+## Audio (`app/audio.py`)
+
+- Sample rate: **48,000 Hz** float32 mono.
+- `pcm` passes through untouched; `wav` and `flac` use `soundfile`; `mp3` (128k), `aac` (128k), `opus` (64k OGG) encode through `ffmpeg` reading raw `S16LE`.
+- `to_pcm16le` always **clamps** to `[-1.0, 1.0]`, never wraps.
+- HTTP streaming forces `wav` (with `0xFFFFFFFF` sentinel header) or headerless `pcm`. WebSocket streaming uses **one persistent streaming `ffmpeg` encoder per session** for lossy codecs.
+
+## API (`app/server.py`, `app/routers/`)
+
+- The app is assembled from two router groups over a shared `RouterContext`: `app/routers/openai_compat.py` (speech, WebSocket, models) and `app/routers/product.py` (voices, training, config, health, metrics, activity, UI). `app/server.py` keeps the middleware, error envelopes, stall monitor and store wiring.
+- `POST /v1/audio/speech`: JSON body (`model`, `input`, `voice`, `speed` `0.25..4.0`, `response_format` `mp3|wav|flac|aac|opus|pcm`, `stream`, `stream_format` `sse|audio`, `language`). Map aliases (`text`/`prompt` → `input`, `format` → `response_format`, `enable_streaming` → `stream`). Ignore unknown fields.
+- Over-length input → `413 input_too_long`. Wrong model → `404 model_not_found`. Every response carries `X-Request-Id`.
+- SSE stream (`stream_format=sse`): `speech.audio.delta` (base64 PCM), `speech.audio.done`, `data: [DONE]`, header `X-Accel-Buffering: no`.
+- Raw stream (`stream_format=audio`): chunked WAV sentinel or headerless PCM.
+- WebSocket `GET /v1/audio/speech/ws`: bidirectional streaming. Client: `start`, `append` (asymmetric clause accumulator flushing at sentence terminator or 400 chars), `flush`, `cancel` (instant barge-in), `end`. Server: `ready`, `speech.audio.delta`, `speech.audio.done`, `error`, `closed`. Auth also accepts `?api_key=`. One active job per session so audio never interleaves.
+- Training routes (`app/train.py`, GPU-only): `POST /v1/voices/train`, `GET /v1/voices/train`, `GET /v1/voices/train/{id}`, `DELETE /v1/voices/train/{id}` (isolated subprocess, bounded `TRAIN_MAX_QUEUE=2`, WER gate `<= 0.30`, hot reload on success). Uploads are size-capped (`TRAIN_CLIP_MAX_BYTES` 25 MiB per clip, `TRAIN_TOTAL_MAX_BYTES` 200 MiB total) and copied under sanitized names, so a crafted filename cannot escape the data dir. Jobs persist in the SQLite `train_jobs` table; on startup `TrainingService.recover` marks half-run jobs `failed` (`interrupted`) and removes orphan job dirs.
+- Dynamic config routes: `GET /v1/config`, `PATCH /v1/config` (admin-auth when `API_KEY` set; updates tunables under lock without restart). `GET /v1/config` also returns `hot_swappable` and `requires_reload` lists; `PATCH` classifies each key: pool caps apply hot, `model_path`/`precision` trigger `engine.reload_decoder`. Env keeps only startup overrides (`HOST`, `PORT`, `API_KEY`, `TRAIN_DATA_DIR`, `LOG_LEVEL`, plus `VIENEU_REPO`, `DEVICE`, `VIENEU_PRECISION`, `PRELOAD`, `WARMUP`, …).
+- Ops routes: `GET /v1/voices`, `GET /v1/audio/voices`, `GET /v1/models`, `GET /health`, `GET /ready` (`503` while loading or warming), `GET /live`, `GET /metrics`, `GET /metrics/prometheus`, `GET /v1/activity` (last 200 request and training events).
+- Web UI: `GET /ui` serves one static page (`app/static/index.html` + `app/static/app.js`, no framework) with voice list and preview, synthesis form with live SSE playback, training upload with job polling, config edit, and the activity log.
+- Observability: every response carries `X-Request-Id` and `X-Span-Id`; `LOG_JSON=1` switches logs to one JSON object per line with `request_id`, `voice`, `job_id`, `latency_ms`, `rtf`, `state`. Tracing uses opentelemetry when installed, else lightweight span ids. A loop-stall monitor logs when the event loop blocks past `LOOP_STALL_THRESHOLD` (0.5 s).
+- Stream keepalives: SSE injects `: keepalive` comments and WebSocket sends `{"type":"keepalive"}` whenever idle past `STREAM_KEEPALIVE_SECONDS` (15 s), so silent proxies do not drop connections.
+- Errors use the OpenAI envelope `{"error":{"message","type","param","code"}}`. Always set `Retry-After` header before sending `503`.
+- Auth: `Authorization: Bearer <key>` or `X-Api-Key` when `API_KEY` is set. CORS via `CORS_ORIGINS`.
+
+## Security (`app/security.py`)
+
+- Upload caps: every upload reads through a streaming byte cap (`read_upload_capped`); a clip over the cap or a total over the total cap aborts with `413 upload_too_large` before the rest of the body is read.
+- Path traversal: `check_reference` resolves the path and requires it to stay inside the data root; anything else is `400 invalid_reference`.
+- SSRF: reference audio URLs are fetched only over `http(s)` and never follow redirects to other hosts.
+- Audio validity: uploaded reference clips are probed (duration and sample rate) before a clone voice is created; bad audio is `400 invalid_reference`.
+
+## Inference & backends (`app/backends/vieneu.py`, `app/protocols.py`)
+
+- `Decoder` and `Phonemizer` protocols are the only model boundaries; tests inject fake doubles. `Decoder` also has `decode_batch` for the micro-batcher.
+- Production backend: `VieNeuDecoder` wrapping `vieneu.Vieneu(mode="v3turbo", backbone_repo=...)` (GPU PyTorch continuous batching + CUDA graphs; CPU torch-free ONNX int8) and `VieNeuPhonemizer` wrapping `sea_g2p.SEAPipeline(lang="vi")`.
+- The decoder passes `max_chars=1024` to `infer`/`infer_stream`/`infer_batch` so each engine group is one SDK chunk (no double-chunking at the SDK's 256-char boundary). The engine keeps its 200/510 rune grouping.
+- `speed` is never passed to the SDK (v3 Turbo has no such argument); the engine resamples when `speed != 1.0`.
+- `dropped_words` is measured for real: input word count minus non-empty phoneme groups in the sea-g2p output (one space-separated group per word). It is never hardcoded to 0.
+- `apply_watermark` follows the `VIENEU_WATERMARK` toggle, off by default; the native output contract is the decoder's raw samples.
+
+## Never
+
+- Reintroduce Kokoro code or hardcoded Vietnamese regex/TSV text preprocessing.
+- Double-normalize text before `sea-g2p` / `vieneu`.
+- Reintroduce crossfade, gain, peak normalization, or watermark by default.
+- Break the cache key contract (must include `sample_rate=48000`) or skip clamping PCM16.
+- Run LoRA training in the main serving process.

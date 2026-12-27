@@ -1,0 +1,82 @@
+"""Tests for the VieNeu backend: phonemizer, decoder, splitting, fitting."""
+
+import numpy as np
+from fakes import FakeSDK
+
+from app.backends.vieneu import (
+    SAMPLE_RATE,
+    VieNeuDecoder,
+    VieNeuPhonemizer,
+    fit_text,
+    split_sentences,
+)
+
+
+class _StubPipeline:
+    """sea-g2p stand-in: rune count equals character count."""
+
+    def run(self, text: str, punc_norm: bool = True) -> str:
+        return text
+
+
+def test_sample_rate_is_48k():
+    assert SAMPLE_RATE == 48000
+
+
+def test_phonemizer_passes_text_through_and_counts_runes():
+    phonemizer = VieNeuPhonemizer(factory=_StubPipeline)
+    text, runes = phonemizer.phonemize("Xin chào world")
+    assert text == "Xin chào world"
+    assert runes == len("Xin chào world")
+
+
+def test_decoder_passes_voice_speed_ref_and_disables_watermark():
+    sdk = FakeSDK()
+    decoder = VieNeuDecoder("repo", sdk=sdk)
+    audio = decoder.decode("Xin chào.", "Hải Đăng", 1.2, ref_audio="/tmp/ref.wav")
+    kind, text, kwargs = sdk.calls[0]
+    assert kind == "infer"
+    assert text == "Xin chào."
+    assert kwargs["voice"] == "Hải Đăng"
+    assert kwargs["speed"] == 1.2
+    assert kwargs["ref_audio"] == "/tmp/ref.wav"
+    assert kwargs["apply_watermark"] is False
+    assert audio.dtype == np.float32
+
+
+def test_decoder_stream_yields_float32_chunks():
+    sdk = FakeSDK()
+    decoder = VieNeuDecoder("repo", sdk=sdk)
+    chunks = list(decoder.decode_stream("Xin chào.", "Hải Đăng", 1.0))
+    assert len(chunks) == 2
+    assert all(chunk.dtype == np.float32 for chunk in chunks)
+    assert sdk.calls[0][0] == "infer_stream"
+    assert sdk.calls[0][2]["apply_watermark"] is False
+
+
+def test_split_sentences_keeps_terminators_attached():
+    parts = split_sentences("Câu một. Câu hai!\nCâu ba?")
+    assert parts == ["Câu một.", "Câu hai!", "Câu ba?"]
+
+
+def test_fit_text_splits_over_limit_at_clause_breaks():
+    phonemizer = VieNeuPhonemizer(factory=_StubPipeline)
+    text = "một, hai, ba, " * 60
+    parts = fit_text(text, phonemizer, 510)
+    assert len(parts) > 1
+    assert all(len(part) <= 510 for part in parts)
+    # Nothing is rejected and nothing is lost.
+    assert "".join(parts) == text
+
+
+def test_fit_text_respects_depth_cap_on_boundary_less_text():
+    phonemizer = VieNeuPhonemizer(factory=_StubPipeline)
+    text = "x" * 2000
+    parts = fit_text(text, phonemizer, 510)
+    assert len(parts) <= 256
+    assert "".join(parts) == text
+
+
+def test_fit_text_leaves_short_text_alone():
+    phonemizer = VieNeuPhonemizer(factory=_StubPipeline)
+    assert fit_text("Ngắn.", phonemizer, 510) == ["Ngắn."]
