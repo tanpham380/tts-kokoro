@@ -14,7 +14,7 @@
 # 200 once it is ready. Every /v1/* route also answers verbatim under the
 # Generic Proxy prefix /model/proxy/<route>/.
 backend_name: VieNeu-TTS-v3-Turbo-custom
-default_version: "1.0.2.9"
+default_version: "1.0.2.10"
 health_check_path: /v1/models
 description: >-
   VieNeu-TTS v3 Turbo OpenAI-compatible 48 kHz Vietnamese+English TTS server
@@ -28,6 +28,21 @@ default_env:
   VIENEU_REPO: "{{model_path}}"
   SERVED_MODEL_NAME: "{{model_name}}"
 version_configs:
+  "1.0.2.10":
+    # GPU: PyTorch continuous batching + isolated LoRA training subprocess.
+    image_name: phamthanhtanlop92/vieneu-tts-server:v1.0.2.10-gpu
+    custom_framework: cuda
+    run_command: >-
+      uvicorn app.server:app --host 0.0.0.0 --port {{port}} --log-level info
+  "1.0.2.10-cpu":
+    # CPU: torch-free ONNX int8 runtime.
+    image_name: phamthanhtanlop92/vieneu-tts-server:v1.0.2.10-cpu
+    custom_framework: cpu
+    env:
+      DEVICE: cpu
+      VIENEU_PRECISION: int8
+    run_command: >-
+      uvicorn app.server:app --host 0.0.0.0 --port {{port}} --log-level info
   "1.0.2.9":
     # GPU: PyTorch continuous batching + isolated LoRA training subprocess.
     image_name: phamthanhtanlop92/vieneu-tts-server:v1.0.2.9-gpu

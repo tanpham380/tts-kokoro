@@ -10,11 +10,15 @@ frontend). The decoder's 48 kHz samples reach clients by plain concatenation
 Chunk grouping is the performance lever: the first sentence decodes alone so
 first-audio latency stays at one decoder launch, later sentences accumulate
 until adding the next would exceed ``CHUNK_TARGET_PHONEMES`` (200, runtime
-tunable), and a group over 510 runes splits recursively at clause breaks. The
-viNeu backend decodes each group with one ``infer`` (the SDK auto-batches its
-internal chunks) or ``infer_stream`` for streaming jobs.
+tunable), and a group over the rune limit splits recursively at clause breaks.
+The limit is contention-aware: one job alone gets the full 510 runes, under
+contention a fair share of them, and a queue deeper than 16 shrinks the group
+target to 100 so more jobs interleave. The viNeu backend decodes each group
+with one ``infer`` (the SDK auto-batches its internal chunks) or
+``infer_stream`` for streaming jobs.
 
-Backpressure: bounded active jobs, bounded queue, bounded LRU cache. Over cap
+Backpressure: one admission cap over running plus waiting requests
+(``MAX_INFLIGHT_REQUESTS``), bounded train queue, bounded LRU cache. Over cap
 the engine sheds with ``503`` + ``Retry-After`` instead of slowing down.
 
 Nothing here imports torch or the vieneu SDK at module level: tests inject a
@@ -673,6 +677,17 @@ class TTSEngine:
         clean_text = unicodedata.normalize("NFC", text).strip()
 
         target = self.runtime.chunk_target_phonemes
+        active, queued = self._gate_counts()
+        # vLLM-style budget feedback: a deep queue shrinks the group target so
+        # more jobs interleave and waits stay short. The engine never grows the
+        # target on its own: chunk_target_phonemes stays the explicit knob.
+        if queued >= 16:
+            target = min(target, 100)
+        # Contention-aware long-chunk cap: one job alone may use the whole 510
+        # runes; under contention a group only gets a fair share of it, so a
+        # long chunk cannot hold the slot for its whole decode.
+        inflight = active + queued
+        limit = MAX_PHONEMES if inflight <= 1 else max(100, MAX_PHONEMES // inflight)
         pending: list[str] = []
         pending_runes = 0
         first = True
@@ -682,20 +697,20 @@ class TTSEngine:
                 # The first sentence decodes alone: first-audio latency stays
                 # at one decoder launch.
                 yield from self._decode_group(
-                    decoder, voice, [sentence], speed, reference_audio, streaming
+                    decoder, voice, [sentence], speed, reference_audio, streaming, limit
                 )
                 first = False
                 continue
             if pending and pending_runes + count > target:
                 yield from self._decode_group(
-                    decoder, voice, pending, speed, reference_audio, streaming
+                    decoder, voice, pending, speed, reference_audio, streaming, limit
                 )
                 pending, pending_runes = [], 0
             pending.append(sentence)
             pending_runes += count
         if pending:
             yield from self._decode_group(
-                decoder, voice, pending, speed, reference_audio, streaming
+                decoder, voice, pending, speed, reference_audio, streaming, limit
             )
 
     def _decode_group(
@@ -706,6 +721,7 @@ class TTSEngine:
         speed: float,
         reference_audio: str | None,
         streaming: bool,
+        limit: int = MAX_PHONEMES,
     ) -> Iterator[np.ndarray]:
         """Fit one grouped chunk under the rune limit and decode it.
 
@@ -717,7 +733,7 @@ class TTSEngine:
         failure leaves through the same OpenAI error envelope.
         """
         piece = " ".join(texts)
-        for part in fit_text(piece, self.phonemizer, MAX_PHONEMES):
+        for part in fit_text(piece, self.phonemizer, limit):
             if not part.strip():
                 continue
             if not self._breaker.allow():
@@ -859,6 +875,11 @@ class TTSEngine:
             except BaseException:
                 self._queued -= 1
                 raise
+
+    def _gate_counts(self) -> tuple[int, int]:
+        """(running jobs, waiting jobs) right now, read under the gate lock."""
+        with self._gate:
+            return self._active, self._queued
 
     def _release(self, samples: int, seconds: float, *, failed: bool) -> None:
         with self._gate:

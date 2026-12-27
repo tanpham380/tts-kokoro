@@ -190,6 +190,37 @@ def test_queued_request_waits_for_a_slot_without_timeout(tmp_path):
     holder.join(timeout=5)
 
 
+def test_contention_shrinks_the_long_chunk_cap(tmp_path):
+    """Two jobs in the system: a long chunk gets a fair share, not all 510."""
+    engine, decoder = make_engine(tmp_path)
+    engine._active = 1
+    engine._queued = 1
+    text = "x" * 600 + " Câu ngắn."
+    list(engine._chunks_for(decoder, "Hải Đăng", text, 1.0, "vi", None, False))
+    parts = [len(part) for part, *_ in decoder.calls]
+    assert max(parts) <= 255
+
+
+def test_lonely_job_keeps_the_full_chunk_cap(tmp_path):
+    engine, decoder = make_engine(tmp_path)
+    engine._active = 1
+    engine._queued = 0
+    text = "x" * 600 + " Câu ngắn."
+    list(engine._chunks_for(decoder, "Hải Đăng", text, 1.0, "vi", None, False))
+    parts = [len(part) for part, *_ in decoder.calls]
+    assert 255 < max(parts) <= 510
+
+
+def test_deep_queue_shrinks_the_group_target(tmp_path):
+    engine, decoder = make_engine(tmp_path)
+    engine._queued = 16
+    text = " ".join(f"Câu số {i}." for i in range(40))
+    list(engine._chunks_for(decoder, "Hải Đăng", text, 1.0, "vi", None, False))
+    sizes = [len(part) for part, *_ in decoder.calls]
+    assert max(sizes) <= 100
+    assert len(sizes) > 1
+
+
 def test_draining_refuses_new_work(tmp_path):
     engine, _decoder = make_engine(tmp_path)
     engine.begin_shutdown()
