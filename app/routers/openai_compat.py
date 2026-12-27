@@ -376,6 +376,9 @@ class _WsSession:
                     )
                     continue
                 await self._handle(payload)
+                if self.ending:
+                    # "end": stop reading, let the worker drain, then close.
+                    break
         except Exception:  # WebSocketDisconnect and friends
             pass
         finally:
@@ -527,13 +530,21 @@ class _WsSession:
                 )
             except TimeoutError:
                 # Idle proxy keepalive: a typed message, not a frame ping, so
-                # JSON-only clients see it too.
-                try:
-                    await self.ws.send_json({"type": "keepalive"})
-                except Exception:  # pragma: no cover - client gone
-                    return
+                # JSON-only clients see it too. Sent only while a job is
+                # decoding — once synthesis is done the session goes straight
+                # to ``closed`` with no heartbeat in between.
+                if self.job is not None and not self.job.done():
+                    try:
+                        await self.ws.send_json({"type": "keepalive"})
+                    except Exception:  # pragma: no cover - client gone
+                        return
                 continue
             if message.get("type") == "closed":
+                # The close sentinel goes to the client first, then ends the
+                # sender: the session must observe "closed", not just a
+                # WebSocket close frame.
+                with contextlib.suppress(Exception):  # pragma: no cover - client gone
+                    await self.ws.send_json(message)
                 return
             try:
                 await self.ws.send_json(message)

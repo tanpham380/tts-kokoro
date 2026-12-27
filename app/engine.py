@@ -35,7 +35,7 @@ from typing import Any
 
 import numpy as np
 
-from .audio import concat, resample_time
+from .audio import concat
 from .backends.vieneu import (
     SAMPLE_RATE,
     VieNeuDecoder,
@@ -630,11 +630,9 @@ class TTSEngine:
                         code="synthesis_timeout",
                         retry_after=self._retry_hint(),
                     )
-                if pace != 1.0:
-                    # The SDK has no speed argument on v3 Turbo; speed is a
-                    # documented, opt-in time-domain resample of the decoded
-                    # audio (pitch kept). speed == 1.0 stays native.
-                    chunk = resample_time(chunk, pace)
+                # Speed is applied by the decoder as a time-domain resample
+                # (speed != 1.0) or not at all (speed == 1.0, native bytes);
+                # the engine never touches the samples here.
                 produced += chunk.size
                 yield chunk
             failed = False
@@ -697,7 +695,9 @@ class TTSEngine:
         Every decoder launch goes through the circuit breaker and the retry
         wrapper: transient failures are retried up to ``decode_retries``
         times, and after ``breaker_failures`` consecutive failures the
-        breaker opens and sheds with 503 + ``Retry-After``.
+        breaker opens and sheds with 503 + ``Retry-After``. A decoder error
+        that survives the retries surfaces as a 500 ``APIError`` so every
+        failure leaves through the same OpenAI error envelope.
         """
         piece = " ".join(texts)
         for part in fit_text(piece, self.phonemizer, MAX_PHONEMES):
@@ -719,9 +719,11 @@ class TTSEngine:
                 else:
                     yield self._decode_one(decoder, part, voice, speed, reference_audio)
                 self._breaker.record_success()
-            except Exception:
+            except Exception as exc:
                 self._breaker.record_failure()
-                raise
+                raise APIError(
+                    f"decode failed: {exc}", status_code=500, code="internal"
+                ) from exc
 
     def _decode_one(
         self,
@@ -734,11 +736,12 @@ class TTSEngine:
         """One batched decode, retried on transient failure.
 
         On the GPU offline path the decode goes through the 20 ms
-        micro-batcher: concurrent requests of the same voice and similar
-        length share one ``decode_batch`` call. CPU/ONNX decodes directly.
+        micro-batcher: concurrent requests of the same voice, speed and
+        similar length share one ``decode_batch`` call. CPU/ONNX decodes
+        directly.
         """
         if self.settings.microbatch and (self._device or "").startswith("cuda"):
-            return self._microbatch.submit(decoder, part, voice, reference_audio)
+            return self._microbatch.submit(decoder, part, voice, speed, reference_audio)
         attempts = 1 + max(0, self.settings.decode_retries)
         for attempt in range(attempts):
             try:
@@ -789,6 +792,9 @@ class TTSEngine:
             try:
                 yield first
                 yield from iterator
+                # The stream completed: never fall through to another attempt,
+                # or the same audio would be decoded and yielded again.
+                return
             finally:
                 close = getattr(iterator, "close", None)
                 if close is not None:

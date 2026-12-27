@@ -19,6 +19,8 @@ PRESETS = [("⭐ Hải Đăng — male voice", "Hải Đăng")]
 
 
 def make_service(tmp_path, **overrides):
+    # Base settings first, then the test's explicit overrides: one value per
+    # key always wins (merge rejects duplicates instead of double kwargs).
     settings = Settings(
         model_path="fake/repo",
         train_data_dir=str(tmp_path / "train"),
@@ -27,8 +29,7 @@ def make_service(tmp_path, **overrides):
         train_max_queue=2,
         train_max_concurrency=1,
         train_wer_max=0.30,
-        **overrides,
-    )
+    ).merge(**overrides)
     registry = VoiceRegistry(
         path=settings.registry_path, presets=preset_entries(PRESETS)
     )

@@ -7,7 +7,9 @@ Two pieces, both behind the protocols in :mod:`app.protocols`:
   the SDK phonemizes internally and auto-batches its own internal chunks.
 * :class:`VieNeuDecoder` holds one ``vieneu.Vieneu(mode="v3turbo",
   backbone_repo=...)`` per loaded model: the base model, plus one per trained
-  voice directory. Output is 48 kHz float32; speed is passed to the SDK.
+  voice directory. Output is 48 kHz float32. Speed is never sent to the SDK:
+  ``speed != 1.0`` resamples the decoded array in the time domain (pitch
+  kept), ``speed == 1.0`` returns the decoder's samples untouched.
 
 sea-g2p detects Vi/En language boundaries inside mixed text on its own, so
 nothing here strips or re-tags English spans.
@@ -23,6 +25,7 @@ from typing import Any
 
 import numpy as np
 
+from ..audio import resample_time
 from ..protocols import Phonemizer
 
 logger = logging.getLogger("vieneu_server.backends.vieneu")
@@ -119,7 +122,9 @@ class VieNeuDecoder:
     The base model serves presets and clones; a trained voice gets its own
     decoder built from its merged model directory. ``decode`` returns the
     whole chunk; ``decode_stream`` yields the SDK's frame-level audio as it
-    is generated. Speed is passed through to the SDK's ``speed`` argument.
+    is generated. The SDK has no ``speed`` argument on v3 Turbo, so speed is
+    applied here as a time-domain resample of the decoded audio when it is
+    not 1.0; at 1.0 the samples pass through byte-for-byte.
     """
 
     sample_rate = SAMPLE_RATE
@@ -146,9 +151,10 @@ class VieNeuDecoder:
         """Synthesize one text chunk into one 48 kHz float32 array.
 
         ``speed`` is not an SDK argument on v3 Turbo (its ``**kwargs`` would
-        swallow it silently); the engine applies time-domain resampling when
-        speed != 1.0. ``max_chars=1024`` keeps each engine group one SDK
-        chunk, so the SDK does not re-split at its own 256-char boundary.
+        swallow it silently); a speed other than 1.0 resamples the decoded
+        array in the time domain after the call. ``max_chars=1024`` keeps
+        each engine group one SDK chunk, so the SDK does not re-split at its
+        own 256-char boundary.
         """
         kwargs: dict[str, Any] = {
             "voice": voice,
@@ -158,12 +164,16 @@ class VieNeuDecoder:
         if ref_audio:
             kwargs["ref_audio"] = ref_audio
         audio = self._sdk.infer(text, **kwargs)
-        return np.asarray(audio, dtype=np.float32)
+        return _resample(np.asarray(audio, dtype=np.float32), speed)
 
     def decode_stream(
         self, text: str, voice: str, speed: float, ref_audio: str | None = None
     ) -> Iterator[np.ndarray]:
-        """Yield 48 kHz float32 chunks as the SDK generates them."""
+        """Yield 48 kHz float32 chunks as the SDK generates them.
+
+        Each chunk is resampled independently when ``speed != 1.0``; at
+        1.0 the SDK's chunks are yielded unchanged.
+        """
         kwargs: dict[str, Any] = {
             "voice": voice,
             "apply_watermark": self.watermark,
@@ -172,7 +182,7 @@ class VieNeuDecoder:
         if ref_audio:
             kwargs["ref_audio"] = ref_audio
         for chunk in self._sdk.infer_stream(text, **kwargs):
-            yield np.asarray(chunk, dtype=np.float32)
+            yield _resample(np.asarray(chunk, dtype=np.float32), speed)
 
     def decode_batch(
         self, texts: list[str], voice: str, speed: float, ref_audio: str | None = None
@@ -181,7 +191,8 @@ class VieNeuDecoder:
 
         Maps to ``sdk.infer_batch``: all texts share one voice and their
         chunks are flattened and batched together, so many short texts fill
-        the batch. On CPU/ONNX the SDK runs them sequentially anyway.
+        the batch. On CPU/ONNX the SDK runs them sequentially anyway. Each
+        result is resampled when ``speed != 1.0``.
         """
         kwargs: dict[str, Any] = {
             "voice": voice,
@@ -191,12 +202,26 @@ class VieNeuDecoder:
         if ref_audio:
             kwargs["ref_audio"] = ref_audio
         results = self._sdk.infer_batch(texts, **kwargs)
-        return [np.asarray(item, dtype=np.float32) for item in results]
+        return [
+            _resample(np.asarray(item, dtype=np.float32), speed) for item in results
+        ]
 
     def close(self) -> None:
         close = getattr(self._sdk, "close", None)
         if close is not None:
             close()
+
+
+def _resample(audio: np.ndarray, speed: float) -> np.ndarray:
+    """Time-domain resample when ``speed != 1.0``; untouched at 1.0.
+
+    The native output contract keeps speed == 1.0 byte-exact; any other
+    speed scales the length by ``1/speed`` and keeps the pitch (linear
+    interpolation over the sample index, see :func:`app.audio.resample_time`).
+    """
+    if speed == 1.0:
+        return audio
+    return resample_time(audio, speed)
 
 
 def split_sentences(text: str) -> list[str]:
@@ -218,7 +243,8 @@ def fit_text(
     """Split ``text_chunk`` until each piece is at most ``max_runes`` runes.
 
     Cuts at clause breaks (``; , : — -`` then space), longest pause first,
-    recursion depth capped at 8. Never rejects or truncates.
+    recursion depth capped at 8. Never rejects or truncates, and the pieces
+    concatenate back to the input exactly — no separator is dropped.
     """
     clause_breaks = (";", ",", ":", "—", "-", " ")
     _, runes = phonemizer.phonemize(text_chunk)
@@ -234,8 +260,10 @@ def fit_text(
     if not split_at:
         split_at = cutoff
 
-    head, tail = text_chunk[:split_at].strip(), text_chunk[split_at:].strip()
-    if not head or not tail:
+    # The split is exact: head and tail concatenate back to the input, so no
+    # space or terminator is ever lost at a clause break.
+    head, tail = text_chunk[:split_at], text_chunk[split_at:]
+    if not head.strip() or not tail.strip():
         return [text_chunk]
     return [
         *fit_text(head, phonemizer, max_runes, depth + 1),

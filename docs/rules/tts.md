@@ -60,7 +60,7 @@ The Python TTS server: Vietnamese + English TTS powered by **VieNeu-TTS v3 Turbo
 - Ops routes: `GET /v1/voices`, `GET /v1/audio/voices`, `GET /v1/models`, `GET /health`, `GET /ready` (`503` while loading or warming), `GET /live`, `GET /metrics`, `GET /metrics/prometheus`, `GET /v1/activity` (last 200 request and training events).
 - Web UI: `GET /ui` serves one static page (`app/static/index.html` + `app/static/app.js`, no framework) with voice list and preview, synthesis form with live SSE playback, training upload with job polling, config edit, and the activity log.
 - Observability: every response carries `X-Request-Id` and `X-Span-Id`; `LOG_JSON=1` switches logs to one JSON object per line with `request_id`, `voice`, `job_id`, `latency_ms`, `rtf`, `state`. Tracing uses opentelemetry when installed, else lightweight span ids. A loop-stall monitor logs when the event loop blocks past `LOOP_STALL_THRESHOLD` (0.5 s).
-- Stream keepalives: SSE injects `: keepalive` comments and WebSocket sends `{"type":"keepalive"}` whenever idle past `STREAM_KEEPALIVE_SECONDS` (15 s), so silent proxies do not drop connections.
+- Stream keepalives: SSE injects `: keepalive` comments and WebSocket sends `{"type":"keepalive"}` whenever idle past `STREAM_KEEPALIVE_SECONDS` (15 s), so silent proxies do not drop connections. The WebSocket heartbeat is sent only while a job is decoding: once synthesis is done the session goes straight to `closed` (delivered as a message before the close frame), never a keepalive in between. `end` stops the receive loop, the worker drains the queue, then the server closes.
 - Errors use the OpenAI envelope `{"error":{"message","type","param","code"}}`. Always set `Retry-After` header before sending `503`.
 - Auth: `Authorization: Bearer <key>` or `X-Api-Key` when `API_KEY` is set. CORS via `CORS_ORIGINS`.
 
@@ -76,7 +76,7 @@ The Python TTS server: Vietnamese + English TTS powered by **VieNeu-TTS v3 Turbo
 - `Decoder` and `Phonemizer` protocols are the only model boundaries; tests inject fake doubles. `Decoder` also has `decode_batch` for the micro-batcher.
 - Production backend: `VieNeuDecoder` wrapping `vieneu.Vieneu(mode="v3turbo", backbone_repo=...)` (GPU PyTorch continuous batching + CUDA graphs; CPU torch-free ONNX int8) and `VieNeuPhonemizer` wrapping `sea_g2p.SEAPipeline(lang="vi")`.
 - The decoder passes `max_chars=1024` to `infer`/`infer_stream`/`infer_batch` so each engine group is one SDK chunk (no double-chunking at the SDK's 256-char boundary). The engine keeps its 200/510 rune grouping.
-- `speed` is never passed to the SDK (v3 Turbo has no such argument); the engine resamples when `speed != 1.0`.
+- `speed` is never passed to the SDK (v3 Turbo has no such argument); the decoder resamples the decoded array in the time domain when `speed != 1.0`, and the micro-batcher carries `speed` through to `decode_batch` so the GPU path resamples too.
 - `dropped_words` is measured for real: input word count minus non-empty phoneme groups in the sea-g2p output (one space-separated group per word). It is never hardcoded to 0.
 - `apply_watermark` follows the `VIENEU_WATERMARK` toggle, off by default; the native output contract is the decoder's raw samples.
 

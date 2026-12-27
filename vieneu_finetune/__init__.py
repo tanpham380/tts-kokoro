@@ -14,7 +14,7 @@ and in a sibling ``VieNeu-TTS`` checkout. Defaults match the spec: rank
 
 from __future__ import annotations
 
-__all__ = ["find_finetune_dir", "main"]
+__all__ = ["find_finetune_dir", "main", "run"]
 
 DEFAULT_RANK = "16"
 DEFAULT_LR = "2e-4"
@@ -68,3 +68,14 @@ def main(argv: list[str] | None = None) -> int:
     from .__main__ import run
 
     return run(argv)
+
+
+def run(argv: list[str] | None = None) -> int:
+    """Run the training CLI in-process; same as ``python -m vieneu_finetune``.
+
+    Re-exported from :mod:`vieneu_finetune.__main__` so tests and scripts can
+    call ``vieneu_finetune.run([...])`` directly.
+    """
+    from .__main__ import run as _run
+
+    return _run(argv)

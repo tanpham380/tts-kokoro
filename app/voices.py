@@ -305,31 +305,35 @@ class VoiceRegistry:
     def append(self, entry: VoiceEntry) -> None:
         """Persist ``entry`` (SQLite row, or the JSON file as fallback).
 
-        The training service calls :meth:`reload` afterwards so the swap is
-        explicit and observable.
+        The live entry tuple is re-merged right away, so the engine resolves
+        the new voice without waiting for a :meth:`reload`.
         """
         with self._lock:
             if self._store is not None:
                 self._store.voice_upsert(entry.to_json())
                 self._load_file()
+                self._merge()
                 return
             self._load_file()
             kept = [e for e in self._file_entries if e.id != entry.id]
             kept.append(entry)
             self._write_file(kept)
             self._file_entries = tuple(kept)
+            self._merge()
 
     def remove(self, voice_id: str) -> None:
-        """Drop an entry (WER-gate rollback)."""
+        """Drop an entry (WER-gate rollback); re-merge immediately."""
         with self._lock:
             if self._store is not None:
                 self._store.voice_delete(voice_id)
                 self._load_file()
+                self._merge()
                 return
             self._load_file()
             kept = [e for e in self._file_entries if e.id != voice_id]
             self._write_file(kept)
             self._file_entries = tuple(kept)
+            self._merge()
 
     def _write_file(self, entries: list[VoiceEntry]) -> None:
         payload = {"version": 1, "voices": [e.to_json() for e in entries]}

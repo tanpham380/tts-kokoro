@@ -1,0 +1,2 @@
+[console_scripts]
+vieneu-tts-server = app.cli:main

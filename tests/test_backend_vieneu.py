@@ -38,10 +38,49 @@ def test_decoder_passes_voice_speed_ref_and_disables_watermark():
     assert kind == "infer"
     assert text == "Xin chào."
     assert kwargs["voice"] == "Hải Đăng"
-    assert kwargs["speed"] == 1.2
+    # Speed is never an SDK argument on v3 Turbo: the decoder resamples the
+    # decoded array instead (see the resample test below).
+    assert "speed" not in kwargs
     assert kwargs["ref_audio"] == "/tmp/ref.wav"
     assert kwargs["apply_watermark"] is False
     assert audio.dtype == np.float32
+
+    # The streaming call carries the same kwargs, also without speed.
+    list(decoder.decode_stream("Xin chào.", "Hải Đăng", 1.2, ref_audio="/tmp/ref.wav"))
+    kind, text, kwargs = sdk.calls[1]
+    assert kind == "infer_stream"
+    assert kwargs["voice"] == "Hải Đăng"
+    assert "speed" not in kwargs
+    assert kwargs["ref_audio"] == "/tmp/ref.wav"
+    assert kwargs["apply_watermark"] is False
+
+
+def test_decoder_resamples_after_decode_and_leaves_speed_one_untouched():
+    class _RampSDK:
+        """Returns a known ramp so the resample is checkable by value."""
+
+        def __init__(self) -> None:
+            self.calls: list[dict] = []
+
+        def infer(self, text: str, **kwargs) -> np.ndarray:
+            self.calls.append(kwargs)
+            return np.arange(4800, dtype=np.float32) / 4800.0
+
+    sdk = _RampSDK()
+    decoder = VieNeuDecoder("repo", sdk=sdk)
+
+    # speed == 1.0: the decoder's array comes back unchanged, byte for byte.
+    native = sdk.infer("", voice="v", apply_watermark=False, max_chars=1024)
+    assert np.array_equal(decoder.decode("X.", "v", 1.0), native)
+
+    # speed == 1.2: length scales by 1/1.2 and the pitch is untouched — the
+    # output is the linear interpolation of the input at 1.2x sample rate.
+    fast = decoder.decode("X.", "v", 1.2)
+    assert len(fast) == round(4800 / 1.2)
+    src = np.arange(len(fast), dtype=np.float64) * 1.2
+    expected = np.interp(src, np.arange(4800), native).astype(np.float32)
+    assert np.allclose(fast, expected, atol=1e-6)
+    assert "speed" not in sdk.calls[0]
 
 
 def test_decoder_stream_yields_float32_chunks():

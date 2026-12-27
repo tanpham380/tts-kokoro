@@ -14,8 +14,31 @@ def test_module_app_exists_for_uvicorn_run_command():
     assert module_app is not None
 
 
+def _route_paths(routes) -> set[str]:
+    """Collect every route path, recursing through included routers and mounts.
+
+    FastAPI's ``include_router`` wraps each router in an ``_IncludedRouter``
+    that has no ``path`` of its own; the real paths live on the wrapped
+    router's routes. Mounts (the /ui static files) hide theirs under
+    ``.routes``.
+    """
+    paths: set[str] = set()
+    for route in routes:
+        path = getattr(route, "path", None)
+        if path:
+            paths.add(path)
+        included = getattr(route, "original_router", None)
+        if included is not None:
+            paths |= _route_paths(included.routes)
+        else:
+            mounted = getattr(route, "routes", None)
+            if mounted:
+                paths |= _route_paths(mounted)
+    return paths
+
+
 def test_route_table_is_complete():
-    paths = {route.path for route in module_app.routes}
+    paths = _route_paths(module_app.routes)
     expected = {
         "/v1/audio/speech",
         "/v1/audio/speech/ws",

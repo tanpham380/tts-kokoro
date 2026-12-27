@@ -22,6 +22,8 @@ PRESETS = [
 
 
 def make_engine(tmp_path, **overrides):
+    # Base settings first, then the test's explicit overrides: one value per
+    # key always wins (merge rejects duplicates instead of double kwargs).
     settings = Settings(
         model_path="fake/repo",
         preload=False,
@@ -32,8 +34,7 @@ def make_engine(tmp_path, **overrides):
         cache_max_entries=8,
         cache_max_bytes=1 << 20,
         registry_path=str(tmp_path / "voices.json"),
-        **overrides,
-    )
+    ).merge(**overrides)
     registry = VoiceRegistry(
         path=settings.registry_path,
         presets=[

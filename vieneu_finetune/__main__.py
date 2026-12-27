@@ -20,8 +20,7 @@ from pathlib import Path
 from . import DEFAULT_EPOCHS, DEFAULT_LR, DEFAULT_RANK, find_finetune_dir
 
 
-def _build_train_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="vieneu_finetune train")
+def _add_train_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--data", required=True, help="train.parquet path")
     parser.add_argument("--output-dir", required=True, help="where the run lands")
     parser.add_argument("--run", required=True, help="run name under output-dir")
@@ -40,19 +39,15 @@ def _build_train_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="merge the adapter into the base model after training",
     )
-    return parser
 
 
-def _build_merge_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="vieneu_finetune merge")
+def _add_merge_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--adapter", required=True, help="adapter directory")
     parser.add_argument("--out", required=True, help="merged model output directory")
     parser.add_argument("--base", required=True, help="base model repo or dir")
-    return parser
 
 
-def _build_voice_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="vieneu_finetune voice")
+def _add_voice_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--audio", required=True, help="3-8 s clean clip of the voice speaker"
     )
@@ -70,7 +65,6 @@ def _build_voice_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--no-denoise", action="store_true", help="skip denoise of the clip"
     )
-    return parser
 
 
 def run(argv: list[str] | None = None) -> int:
@@ -78,12 +72,12 @@ def run(argv: list[str] | None = None) -> int:
     args = argv if argv is not None else sys.argv[1:]
     parser = argparse.ArgumentParser(prog="vieneu_finetune")
     sub = parser.add_subparsers(dest="command", required=True)
-    train_parser = _build_train_parser()
-    merge_parser = _build_merge_parser()
-    voice_parser = _build_voice_parser()
-    sub.add_parser("train", parents=[train_parser])
-    sub.add_parser("merge", parents=[merge_parser])
-    sub.add_parser("voice", parents=[voice_parser])
+    # The subparsers get the arguments directly: passing them as ``parents``
+    # would copy each parent's auto-generated -h/--help and clash with the
+    # subparser's own.
+    _add_train_args(sub.add_parser("train"))
+    _add_merge_args(sub.add_parser("merge"))
+    _add_voice_args(sub.add_parser("voice"))
     parsed = parser.parse_args(args)
 
     try:

@@ -161,7 +161,9 @@ class TrainingService:
         self.runtime = runtime
         self.store = store
         self._jobs: OrderedDict[str, TrainJob] = OrderedDict()
-        self._lock = threading.Lock()
+        # Re-entrant: _fail() takes the lock itself and is also called from
+        # contexts that already hold it (cancel, the cancelled-task handler).
+        self._lock = threading.RLock()
         # Metrics: jobs entered each state, total train seconds, queue depth.
         self._jobs_total: dict[str, int] = {}
         self._train_seconds = 0.0
@@ -422,6 +424,10 @@ class TrainingService:
 
         if start_now:
             self._start(job)
+            # Let the new job reach its first phase before returning: a
+            # concurrent submit must see it as running (queue accounting),
+            # not as an empty queue that admits another job.
+            await asyncio.sleep(0)
         return job
 
     def _start(self, job: TrainJob) -> None:
@@ -483,7 +489,16 @@ class TrainingService:
         started = time.perf_counter()
         try:
             await self._phase(job, STATE_PREPARING, prepare_dataset)
-            await self._train_phase(job)
+            # The training phase is timed here, not inside _train_phase: the
+            # phase_seconds record must exist even when the trainer is a
+            # test double that never touches job.phase_seconds.
+            train_started = time.perf_counter()
+            try:
+                await self._train_phase(job)
+            finally:
+                elapsed = time.perf_counter() - train_started
+                with self._lock:
+                    job.phase_seconds[STATE_TRAINING] = round(elapsed, 3)
             await self._phase(job, STATE_MERGING, merge_lora)
             await self._phase(job, STATE_REGISTERING, register_voice)
             wer = await self._phase(job, "wer_gate", wer_gate)
@@ -566,7 +581,6 @@ class TrainingService:
             TRAINER_LR,
         ]
         logger.info("training job %s: %s", job.id, " ".join(command))
-        started = time.perf_counter()
         proc = await asyncio.create_subprocess_exec(
             *command,
             stdout=asyncio.subprocess.PIPE,
@@ -578,8 +592,6 @@ class TrainingService:
             _stdout, stderr = await proc.communicate()
         finally:
             job.proc = None
-        with self._lock:
-            job.phase_seconds[STATE_TRAINING] = round(time.perf_counter() - started, 3)
         if proc.returncode != 0:
             text = (stderr or b"").decode("utf-8", "replace")
             if _OOM_PATTERN.search(text):

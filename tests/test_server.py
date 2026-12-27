@@ -26,6 +26,8 @@ MODEL_PATH = "models/vieneu-turbo"
 
 
 def make_client(tmp_path, *, load=True, **settings_overrides):
+    # Base settings first, then the test's explicit overrides: one value per
+    # key always wins (merge rejects duplicates instead of double kwargs).
     settings = Settings(
         model_path=MODEL_PATH,
         served_model_name="VieNeu-TTS-v3-Turbo",
@@ -39,8 +41,7 @@ def make_client(tmp_path, *, load=True, **settings_overrides):
         registry_path=str(tmp_path / "voices.json"),
         train_data_dir=str(tmp_path / "train"),
         trained_voices_dir=str(tmp_path / "voices"),
-        **settings_overrides,
-    )
+    ).merge(**settings_overrides)
     registry = VoiceRegistry(
         path=settings.registry_path, presets=preset_entries(PRESETS)
     )
@@ -89,9 +90,11 @@ def test_models_lists_the_gpustack_route_name(tmp_path):
     client, _engine, _decoder, _trainer = make_client(tmp_path, route_name="route-42")
     ids = [model["id"] for model in client.get("/v1/models").json()["data"]]
     assert "route-42" in ids
-    # The route name is also accepted as a model name.
+    # The route name is also accepted as a model name. pcm keeps the test
+    # independent of ffmpeg (the mp3 default needs it).
     response = client.post(
-        "/v1/audio/speech", json={"model": "route-42", "input": "Xin chào."}
+        "/v1/audio/speech",
+        json={"model": "route-42", "input": "Xin chào.", "response_format": "pcm"},
     )
     assert response.status_code == 200
 
@@ -253,15 +256,16 @@ def test_speech_input_limit_is_413(tmp_path):
 
 def test_speech_auth_when_api_key_is_set(tmp_path):
     client, _engine, _decoder, _trainer = make_client(tmp_path, api_key="secret")
-    assert client.post("/v1/audio/speech", json={"input": "X."}).status_code == 401
+    body = {"input": "X.", "response_format": "pcm"}
+    assert client.post("/v1/audio/speech", json=body).status_code == 401
     bearer = client.post(
         "/v1/audio/speech",
-        json={"input": "X."},
+        json=body,
         headers={"Authorization": "Bearer secret"},
     )
     assert bearer.status_code == 200
     header_key = client.post(
-        "/v1/audio/speech", json={"input": "X."}, headers={"X-Api-Key": "secret"}
+        "/v1/audio/speech", json=body, headers={"X-Api-Key": "secret"}
     )
     assert header_key.status_code == 200
 
@@ -482,7 +486,7 @@ def test_decode_retries_transient_failure(tmp_path):
     decoder.fail_times = 1  # first attempt fails, second succeeds
     response = client.post(
         "/v1/audio/speech",
-        json={"input": "xin chào", "voice": "Hải Đăng"},
+        json={"input": "xin chào", "voice": "Hải Đăng", "response_format": "pcm"},
     )
     assert response.status_code == 200
     assert len(decoder.calls) >= 2
