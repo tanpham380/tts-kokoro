@@ -101,7 +101,7 @@ Default tests need no GPU, no network, and no model download (use fake `Decoder`
 3. **Chunk grouping is the performance lever.** Decode the first sentence alone (fast TTFA); group later sentences up to `CHUNK_TARGET_PHONEMES` (200 runes) and split past `510` at clause breaks.
 4. **One owner of the decode path.** Only `EngineCore` touches model weights and CUDA state; the cache serves repeats. Training runs in an isolated subprocess (never OOMs inference).
 5. **Never block the `asyncio` event loop.** G2P rune counting, `ffmpeg` encoding, decode calls, and LoRA training run off the event loop.
-6. **Backpressure, not slowdown.** Bounded active jobs, bounded queue, bounded train queue, and bounded LRU cache (entries + bytes); when full, shed with `503` + `Retry-After`.
+6. **Backpressure, not slowdown.** One admission cap over running plus waiting requests (`MAX_INFLIGHT_REQUESTS`, default 256), bounded train queue, and bounded LRU cache (entries + bytes); when full, shed with `503` + `Retry-After`.
 7. **Inference behind protocols + voice registry as data.** `Decoder` and `Phonemizer` protocols allow GPU-free `pytest` with fake doubles; voices persist in `data/voices.json`.
 
 ## Keep in sync (same commit or PR)

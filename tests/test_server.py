@@ -33,7 +33,6 @@ def make_client(tmp_path, *, load=True, **settings_overrides):
         served_model_name="VieNeu-TTS-v3-Turbo",
         preload=False,
         warmup=False,
-        queue_timeout=0.0,
         synthesis_timeout=0.0,
         max_text_chars=0,
         cache_max_entries=8,
@@ -75,7 +74,6 @@ def make_preload_client(
         served_model_name="VieNeu-TTS-v3-Turbo",
         preload=True,
         warmup=warmup,
-        queue_timeout=0.0,
         synthesis_timeout=0.0,
         max_text_chars=0,
         cache_max_entries=8,
@@ -442,9 +440,13 @@ def test_config_get_and_patch(tmp_path):
 def test_config_patch_needs_admin_auth_when_api_key_set(tmp_path):
     client, _engine, _decoder, _trainer = make_client(tmp_path, api_key="secret")
     assert client.get("/v1/config").status_code == 401
-    assert client.patch("/v1/config", json={"max_queue": 8}).status_code == 401
+    assert (
+        client.patch("/v1/config", json={"max_inflight_requests": 8}).status_code == 401
+    )
     ok = client.patch(
-        "/v1/config", json={"max_queue": 8}, headers={"X-Api-Key": "secret"}
+        "/v1/config",
+        json={"max_inflight_requests": 8},
+        headers={"X-Api-Key": "secret"},
     )
     assert ok.status_code == 200
 
@@ -560,7 +562,6 @@ def test_warmup_marks_ready_and_reports_seconds(tmp_path):
         model_path=MODEL_PATH,
         warmup=True,
         preload=False,
-        queue_timeout=0.0,
         synthesis_timeout=0.0,
         max_text_chars=0,
         registry_path=str(tmp_path / "voices.json"),

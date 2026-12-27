@@ -34,7 +34,6 @@ def make_engine(tmp_path, *, device="cpu", **overrides):
         served_model_name="VieNeu-TTS-v3-Turbo",
         preload=False,
         warmup=False,
-        queue_timeout=0.0,
         synthesis_timeout=0.0,
         max_text_chars=0,
         device=device,
@@ -64,7 +63,6 @@ def make_client(tmp_path, **settings_overrides):
         served_model_name="VieNeu-TTS-v3-Turbo",
         preload=False,
         warmup=False,
-        queue_timeout=0.0,
         synthesis_timeout=0.0,
         max_text_chars=0,
         registry_path=str(tmp_path / "voices.json"),
@@ -98,6 +96,8 @@ def test_microbatch_groups_concurrent_offline_decodes(tmp_path):
     engine, decoder = make_engine(tmp_path, device="cuda", microbatch=True)
     # No CUDA here; force the device so the batcher path activates.
     engine._device = "cuda"
+    # Two decodes must overlap to land in one micro-batch window.
+    engine.runtime.max_concurrency = 2
     results: dict[str, np.ndarray] = {}
 
     def synth(text: str) -> None:

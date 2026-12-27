@@ -111,7 +111,7 @@ A failed job carries `reason` (`dataset_invalid`, `wer_gate`, `train_error`,
 
 `GET` returns the runtime tunables. `PATCH` (admin auth when `API_KEY` is set)
 updates them under the same lock as the registry hot reload, no restart:
-`chunk_target_phonemes`, `max_concurrency`, `max_active_jobs`, `max_queue`,
+`chunk_target_phonemes`, `max_concurrency`, `max_inflight_requests`,
 `train_max_queue`, `train_max_concurrency`, `train_wer_max`, `default_voice`,
 `speed_max`, `precision`, `model_path`.
 

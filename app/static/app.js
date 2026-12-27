@@ -186,7 +186,12 @@ async function loadConfig() {
   if (!res.ok) return;
   const config = await res.json();
   const form = $("config-form");
-  for (const name of ["chunk_target_phonemes", "max_queue", "speed_max", "train_wer_max"]) {
+  for (const name of [
+    "chunk_target_phonemes",
+    "max_inflight_requests",
+    "speed_max",
+    "train_wer_max",
+  ]) {
     if (form.elements[name]) form.elements[name].value = config[name];
   }
 }
@@ -194,7 +199,12 @@ async function loadConfig() {
 $("config-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   const updates = {};
-  for (const name of ["chunk_target_phonemes", "max_queue", "speed_max", "train_wer_max"]) {
+  for (const name of [
+    "chunk_target_phonemes",
+    "max_inflight_requests",
+    "speed_max",
+    "train_wer_max",
+  ]) {
     const value = $("config-form").elements[name].value;
     if (value !== "") updates[name] = value;
   }

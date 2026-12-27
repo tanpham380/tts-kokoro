@@ -114,11 +114,10 @@ class Settings:
     #: Decodes running at once. The v3 Turbo GPU engine batches internally, so
     #: 1 is right for a single GPU; raise it on a multi-GPU box.
     max_concurrency: int = 1
-    #: Requests allowed to wait for a slot; a full queue returns HTTP 503
-    #: instead of growing latency without bound. 0 disables the cap.
-    max_queue: int = 256
-    #: Maximum seconds a request can wait in the queue before timing out with 503.
-    queue_timeout: float = 60.0
+    #: The only admission cap: requests running plus waiting. Over the cap a
+    #: request gets 503 + Retry-After; under it a burst waits in the queue.
+    #: 0 disables the cap.
+    max_inflight_requests: int = 256
     #: Maximum seconds one synthesis may run before it is abandoned with 503.
     synthesis_timeout: float = 300.0
     #: Transient decode failures retried before the request fails (2 = 3 tries).
@@ -209,8 +208,7 @@ class Settings:
             speed=_maybe_float("SPEED", 1.0) or 1.0,
             max_text_chars=_maybe_int("MAX_TEXT_CHARS", 20000) or 0,
             max_concurrency=_maybe_int("MAX_CONCURRENCY", 1) or 1,
-            max_queue=_maybe_int("MAX_QUEUE", 256) or 0,
-            queue_timeout=_maybe_float("QUEUE_TIMEOUT", 60.0) or 60.0,
+            max_inflight_requests=_maybe_int("MAX_INFLIGHT_REQUESTS", 256),
             synthesis_timeout=_maybe_float("SYNTHESIS_TIMEOUT", 300.0) or 0.0,
             decode_retries=_maybe_int("DECODE_RETRIES", 2) or 0,
             breaker_failures=_maybe_int("BREAKER_FAILURES", 5) or 1,
@@ -258,8 +256,7 @@ class Settings:
 RUNTIME_TUNABLES = (
     "chunk_target_phonemes",
     "max_concurrency",
-    "max_active_jobs",
-    "max_queue",
+    "max_inflight_requests",
     "train_max_queue",
     "train_max_concurrency",
     "train_wer_max",
@@ -274,8 +271,7 @@ RUNTIME_TUNABLES = (
 HOT_SWAPPABLE = (
     "chunk_target_phonemes",
     "max_concurrency",
-    "max_active_jobs",
-    "max_queue",
+    "max_inflight_requests",
     "train_max_queue",
     "train_max_concurrency",
     "train_wer_max",
@@ -301,11 +297,11 @@ class RuntimeConfig:
     """
 
     chunk_target_phonemes: int = 200
+    #: Decodes running at once.
     max_concurrency: int = 1
-    #: Decodes running at once. Defaults above ``max_concurrency`` because the
-    #: v3 Turbo GPU engine batches internally and idle slots are cheap.
-    max_active_jobs: int = 4
-    max_queue: int = 256
+    #: The only admission cap: requests running plus waiting. Over the cap a
+    #: request gets 503 + Retry-After; 0 disables the cap.
+    max_inflight_requests: int = 256
     #: Upper bound on the ``speed`` request parameter.
     speed_max: float = 4.0
     default_voice: str = DEFAULT_VOICE
@@ -324,8 +320,7 @@ class RuntimeConfig:
         return cls(
             chunk_target_phonemes=CHUNK_TARGET_PHONEMES,
             max_concurrency=settings.max_concurrency,
-            max_active_jobs=max(4, settings.max_concurrency * 4),
-            max_queue=settings.max_queue,
+            max_inflight_requests=settings.max_inflight_requests,
             default_voice=settings.default_voice,
             precision=settings.precision,
             model_path=settings.model_path,
@@ -374,10 +369,8 @@ def _check_range(name: str, value: Any) -> None:
         raise ValueError("chunk_target_phonemes must be between 1 and 510")
     if name == "max_concurrency" and value < 1:
         raise ValueError("max_concurrency must be at least 1")
-    if name == "max_active_jobs" and value < 1:
-        raise ValueError("max_active_jobs must be at least 1")
-    if name == "max_queue" and value < 0:
-        raise ValueError("max_queue must be at least 0")
+    if name == "max_inflight_requests" and value < 0:
+        raise ValueError("max_inflight_requests must be at least 0")
     if name == "speed_max" and not 0.25 <= value <= 4.0:
         raise ValueError("speed_max must be between 0.25 and 4.0")
     if name == "train_max_queue" and value < 0:

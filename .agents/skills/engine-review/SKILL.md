@@ -29,7 +29,7 @@ Read-only review of changes to the serving layer. Report concrete findings with 
 
 ## 4. Backpressure & cancellation
 
-- Are `MAX_ACTIVE_JOBS`, `MAX_QUEUE`, `TRAIN_MAX_QUEUE`, and LRU cache (entries + bytes) all bounded?
+- Are `MAX_INFLIGHT_REQUESTS`, `TRAIN_MAX_QUEUE`, and LRU cache (entries + bytes) all bounded?
 - Does saturation return `503` with `Retry-After` set **before** sending status?
 - Does disconnect or WebSocket `cancel` (barge-in) abort queued chunks and reap any active `ffmpeg`/train subprocess immediately?
 - On CPU deployments, are `trained` voices refused with `503` + `Retry-After`?

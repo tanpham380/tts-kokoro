@@ -281,10 +281,10 @@ class TTSEngine:
         #: Last event-loop stall in seconds, recorded by the stall monitor.
         self._loop_stall = 0.0
 
-        # A condition gate, not a semaphore: the active and queue caps are
-        # runtime tunables, and a semaphore cannot be resized. One slot is
-        # admitted while active < max_active_jobs; otherwise a request waits
-        # in the bounded queue, or is shed with 503 when the queue is full.
+        # A condition gate, not a semaphore: the inflight cap and the decode
+        # concurrency are runtime tunables, and a semaphore cannot be resized.
+        # One cap guards the gate: active + queued over max_inflight_requests
+        # sheds with 503; under it a request waits in the queue for a slot.
         self._gate = threading.Condition(threading.Lock())
         self._active = 0
         self._queued = 0
@@ -834,46 +834,31 @@ class TTSEngine:
 
     def _acquire(self) -> None:
         hint = self._retry_hint()
-        queue_limit = self.runtime.max_queue
-        timeout = self.settings.queue_timeout
+        cap = self.runtime.max_inflight_requests
+        concurrency = self.runtime.max_concurrency
         wait_started = time.perf_counter()
         with self._gate:
-            if self._active < self.runtime.max_active_jobs:
-                self._active += 1
-                return
-            if queue_limit and self._queued >= queue_limit:
+            if cap and self._active + self._queued >= cap:
                 raise APIError(
-                    f"the server is busy: {self._queued} requests are already "
-                    f"waiting (queue limit {queue_limit})",
+                    f"the server is busy: {self._active + self._queued} requests "
+                    f"are already in flight (limit {cap})",
                     status_code=503,
                     code="server_busy",
                     retry_after=hint,
                 )
+            if self._active < concurrency:
+                self._active += 1
+                return
             self._queued += 1
-            deadline = time.monotonic() + timeout if timeout > 0 else None
-            admitted = False
             try:
-                while not admitted:
-                    if deadline is None:
-                        self._gate.wait()
-                    else:
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0:
-                            raise APIError(
-                                f"the server is busy: request timed out waiting "
-                                f"for a synthesis slot ({timeout}s)",
-                                status_code=503,
-                                code="server_busy",
-                                retry_after=hint,
-                            )
-                        self._gate.wait(remaining)
-                    if self._active < self.runtime.max_active_jobs:
-                        self._active += 1
-                        admitted = True
-                        self._queue_wait.append(time.perf_counter() - wait_started)
-            finally:
-                if not admitted:
-                    self._queued -= 1
+                while self._active >= concurrency:
+                    self._gate.wait()
+                self._active += 1
+                self._queued -= 1
+                self._queue_wait.append(time.perf_counter() - wait_started)
+            except BaseException:
+                self._queued -= 1
+                raise
 
     def _release(self, samples: int, seconds: float, *, failed: bool) -> None:
         with self._gate:
@@ -923,8 +908,8 @@ class TTSEngine:
             "voices_loaded": len(self._trained_pool),
             "voices_available": len(self.registry.entries()),
             "max_text_chars": self.settings.max_text_chars,
-            "max_active_jobs": self.runtime.max_active_jobs,
-            "max_queue": self.runtime.max_queue,
+            "max_concurrency": self.runtime.max_concurrency,
+            "max_inflight_requests": self.runtime.max_inflight_requests,
             "chunk_target_phonemes": self.runtime.chunk_target_phonemes,
             "load_error": self._load_error,
             "load_seconds": self._load_seconds,

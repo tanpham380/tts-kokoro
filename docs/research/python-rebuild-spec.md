@@ -16,7 +16,7 @@ Author: `tts-architect` | Detailed implementation spec: [docs/specs/vieneu-v3-en
 | **Acoustic Backbone & Codec** | **VieNeu-TTS v3 Turbo** (`VieNeuV3TurboForTTS`): 12-layer Qwen3-style causal transformer (GQA 12/4, KV cache) + 2-layer RVQ-16 acoustic decoder + `MOSS-Audio-Tokenizer-Nano` → **48 kHz** float32 mono (`apply_watermark=False`). |
 | **GPU vs CPU Runtime** | GPU (`Dockerfile`): PyTorch continuous batching + shared CUDA graphs (`~115 ms` TTFA, `~1.1 GB` VRAM at 16 streams). CPU (`Dockerfile.cpu`): torch-free ONNX int8 (`~140 ms` TTFA). |
 | **TTFA Chunk Grouping** | Sentence 0 decodes alone (fast TTFA); later sentences group up to `CHUNK_TARGET_PHONEMES` (`200` runes); split past `510` runes at clause breaks. |
-| **Scheduler & Backpressure** | Single `EngineCore` owner; chunk-0 priority + round-robin fairness (max 1 chunk in flight per job); bounded `MAX_ACTIVE_JOBS` + `MAX_QUEUE` (`503` + `Retry-After` `1..60 s`). |
+| **Scheduler & Backpressure** | Single `EngineCore` owner; chunk-0 priority + round-robin fairness (max 1 chunk in flight per job); one admission cap `MAX_INFLIGHT_REQUESTS` over running plus waiting requests (`503` + `Retry-After` `1..60 s`), no queue timeout. |
 | **Caching & Audio** | Bounded LRU batch cache (entries + bytes, key `sha256(text|voice|speed|format|sample_rate=48000)`); `to_pcm16le` clamping `[-1.0, 1.0]`; plain concatenation default. |
 | **LoRA Voice Training (GPU)** | Isolated `asyncio.create_subprocess_exec` (`queued → preparing → training → merging → registering → ready`), `TRAIN_MAX_QUEUE=2`, WER gate `<= 0.30`, atomic hot reload of `data/voices.json`. |
 
@@ -35,8 +35,7 @@ Active `.env.example` keys: `MODEL`, `HOST`, `PORT`, `DEVICE`, `LOG_LEVEL` (opti
 |---|---|
 | `device` | `cuda` if available; else `mps`; else `cpu`. |
 | `max_concurrency` | CUDA: `2` if `free_vram_gb >= 12` else `1`; CPU: `1`. |
-| `max_active_jobs` | `max(4, max_concurrency * 4)`. |
-| `max_queue` | `max(16, min(256, int(avail_ram_gb * 12)))`. |
+| `max_inflight_requests` | `256` (env `MAX_INFLIGHT_REQUESTS`; `0` disables the cap). |
 | `cache_max_bytes` | `clamp(128 MiB..1 GiB, 5% avail_ram)`. |
 | `chunk_target_phonemes` | `200` runes (runtime-tunable via `/v1/config`). |
 | `default_voice` | First available preset from `vieneu.list_preset_voices()`. |

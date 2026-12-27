@@ -32,7 +32,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--api-key")
     parser.add_argument("--default-voice")
     parser.add_argument("--max-concurrency", type=int)
-    parser.add_argument("--max-queue", type=int)
+    parser.add_argument("--max-inflight", type=int)
     parser.add_argument("--preload", action="store_true", default=None)
     parser.add_argument("--no-preload", dest="preload", action="store_false")
     parser.add_argument("--warmup", action="store_true", default=None)
@@ -57,7 +57,7 @@ def main(argv: list[str] | None = None) -> int:
         "api_key",
         "default_voice",
         "max_concurrency",
-        "max_queue",
+        "max_inflight_requests",
         "preload",
         "warmup",
         "log_level",

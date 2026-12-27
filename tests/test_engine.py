@@ -28,7 +28,6 @@ def make_engine(tmp_path, **overrides):
         model_path="fake/repo",
         preload=False,
         warmup=False,
-        queue_timeout=0.0,
         synthesis_timeout=0.0,
         max_text_chars=0,
         cache_max_entries=8,
@@ -139,9 +138,9 @@ def test_trained_voice_on_cpu_is_503_with_retry_after(tmp_path):
 
 
 def test_backpressure_sheds_with_503_when_queue_full(tmp_path):
-    engine, decoder = make_engine(tmp_path, queue_timeout=5.0)
-    engine.runtime.max_active_jobs = 1
-    engine.runtime.max_queue = 1
+    engine, decoder = make_engine(tmp_path)
+    engine.runtime.max_concurrency = 1
+    engine.runtime.max_inflight_requests = 2
     decoder.gate = threading.Event()
 
     holder = threading.Thread(target=engine.synthesize, args=("A.",), daemon=True)
@@ -163,10 +162,10 @@ def test_backpressure_sheds_with_503_when_queue_full(tmp_path):
     waiter.join(timeout=5)
 
 
-def test_queue_timeout_sheds_with_503(tmp_path):
-    engine, decoder = make_engine(tmp_path, queue_timeout=0.2)
-    engine.runtime.max_active_jobs = 1
-    engine.runtime.max_queue = 1
+def test_queued_request_waits_for_a_slot_without_timeout(tmp_path):
+    engine, decoder = make_engine(tmp_path)
+    engine.runtime.max_concurrency = 1
+    engine.runtime.max_inflight_requests = 2
     decoder.gate = threading.Event()
 
     errors: list[APIError] = []
@@ -182,11 +181,12 @@ def test_queue_timeout_sheds_with_503(tmp_path):
     assert decoder.entered.wait(2.0)
     waiter = threading.Thread(target=run, daemon=True)
     waiter.start()
-    waiter.join(timeout=5)
+    time.sleep(0.3)
 
-    assert errors and errors[0].status_code == 503
-    assert errors[0].code == "server_busy"
+    assert errors == []
     decoder.gate.set()
+    waiter.join(timeout=5)
+    assert errors == []
     holder.join(timeout=5)
 
 

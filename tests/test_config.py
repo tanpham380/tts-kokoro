@@ -24,8 +24,7 @@ ENV_VARS = (
     "SPEED",
     "MAX_TEXT_CHARS",
     "MAX_CONCURRENCY",
-    "MAX_QUEUE",
-    "QUEUE_TIMEOUT",
+    "MAX_INFLIGHT_REQUESTS",
     "SYNTHESIS_TIMEOUT",
     "CACHE_MAX_ENTRIES",
     "CACHE_MAX_BYTES",
@@ -92,7 +91,7 @@ def test_runtime_defaults_from_settings():
     runtime = RuntimeConfig.from_settings(Settings(max_concurrency=2))
     assert runtime.chunk_target_phonemes == CHUNK_TARGET_PHONEMES
     assert runtime.max_concurrency == 2
-    assert runtime.max_active_jobs == 8  # max(4, 2*4)
+    assert runtime.max_inflight_requests == 256
     assert runtime.train_max_queue == 2
     assert runtime.train_wer_max == 0.30
 
@@ -106,7 +105,7 @@ def test_apply_validates_and_coerces():
     assert snapshot["train_wer_max"] == 0.2
     assert snapshot["speed_max"] == 2.5
     # Strings coerce to the field type.
-    assert runtime.apply({"max_queue": "64"})["max_queue"] == 64
+    assert runtime.apply({"max_inflight_requests": "64"})["max_inflight_requests"] == 64
     assert set(runtime.snapshot()) == set(RUNTIME_TUNABLES)
 
 
@@ -116,8 +115,7 @@ def test_apply_validates_and_coerces():
         {"chunk_target_phonemes": 0},
         {"chunk_target_phonemes": 511},
         {"max_concurrency": 0},
-        {"max_active_jobs": 0},
-        {"max_queue": -1},
+        {"max_inflight_requests": -1},
         {"speed_max": 0.1},
         {"speed_max": 4.5},
         {"train_max_queue": -1},

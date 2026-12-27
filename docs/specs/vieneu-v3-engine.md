@@ -175,7 +175,7 @@ or `failed` with a `reason` (`dataset_invalid`, `oom`, `wer_gate`, `disk_full`,
   `TRAIN_DATA_DIR`).
 - `GET /v1/config` and `PATCH /v1/config` (admin-auth when `API_KEY` set)
   change tunables at runtime without restart: `CHUNK_TARGET_PHONEMES`,
-  `MAX_CONCURRENCY`, `MAX_ACTIVE_JOBS`, `MAX_QUEUE`, `TRAIN_MAX_QUEUE`,
+  `MAX_CONCURRENCY`, `MAX_INFLIGHT_REQUESTS`, `TRAIN_MAX_QUEUE`,
   `TRAIN_MAX_CONCURRENCY`, `TRAIN_WER_MAX`, default voice, speed clamp,
   `VIENEU_PRECISION`, `VIENEU_REPO`.
 - PATCH applies under the same lock as the registry hot reload and takes

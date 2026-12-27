@@ -29,7 +29,7 @@ Idiomatic, production-grade Python >= 3.11 for a low-latency 48 kHz Vietnamese+E
 
 - **Event loop is I/O-only**: offload CPU-bound work (G2P rune counting, `soundfile`/NumPy encoding, dataset prep) to worker threads via `asyncio.to_thread` or a bounded executor.
 - **Isolate training**: run LoRA training in `asyncio.create_subprocess_exec` so CUDA OOM cannot crash the serving process.
-- **Bounded queues and caches**: bound `MAX_ACTIVE_JOBS`, `MAX_QUEUE`, `TRAIN_MAX_QUEUE`, and LRU cache by **both** entry count and total bytes.
+- **Bounded queues and caches**: bound `MAX_INFLIGHT_REQUESTS`, `TRAIN_MAX_QUEUE`, and LRU cache by **both** entry count and total bytes.
 - **Propagate cancellation & barge-in**: on `asyncio.CancelledError` or WebSocket `cancel`, abort queued chunks, kill active `ffmpeg` encoders cleanly, release slots, and re-raise `CancelledError` unless shutting down.
 - **Single owner of stream channels**: one delivery task writes and closes each job's output queue so disconnect mid-stream never double-closes or hangs.
 - **Monotonic clocks**: measure TTFA, decode deadlines, and `Retry-After` hints with `time.monotonic()` / `time.perf_counter()`.

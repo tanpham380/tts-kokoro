@@ -119,3 +119,34 @@ def test_fit_text_respects_depth_cap_on_boundary_less_text():
 def test_fit_text_leaves_short_text_alone():
     phonemizer = VieNeuPhonemizer(factory=_StubPipeline)
     assert fit_text("Ngắn.", phonemizer, 510) == ["Ngắn."]
+
+
+def test_build_sdk_points_onnx_dir_at_a_local_mount(tmp_path, monkeypatch):
+    """A mounted model directory must not reach hf_hub_download as a repo id."""
+    import sys
+    import types
+
+    from app.backends import vieneu as vienu_module
+
+    calls: list[dict] = []
+
+    def fake_vieneu(**kwargs):
+        calls.append(kwargs)
+        return object()
+
+    module = types.ModuleType("vieneu")
+    module.Vieneu = fake_vieneu
+    monkeypatch.setitem(sys.modules, "vieneu", module)
+
+    mount = tmp_path / "model"
+    (mount / "onnx_update").mkdir(parents=True)
+
+    vienu_module._build_sdk(str(mount), "fp32", "cpu")
+    assert calls[0]["onnx_dir"] == str(mount / "onnx_update")
+
+    # No onnx_int8 folder in this mount: the int8 build falls back to the hub.
+    vienu_module._build_sdk(str(mount), "int8", "cpu")
+    assert "onnx_dir" not in calls[1]
+
+    vienu_module._build_sdk("pnnbao-ump/VieNeu-TTS-v3-Turbo", "fp32", None)
+    assert "onnx_dir" not in calls[2]

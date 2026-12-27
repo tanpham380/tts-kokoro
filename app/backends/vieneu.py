@@ -18,6 +18,7 @@ nothing here strips or re-tags English spans.
 from __future__ import annotations
 
 import logging
+import os
 import re
 import threading
 from collections.abc import Iterator
@@ -54,6 +55,14 @@ def _build_sdk(repo: str, precision: str, device: str | None) -> Any:
     if precision == "int8":
         kwargs["precision"] = "int8"
     kwargs["max_streams"] = 16 if _is_cuda(device) else 2
+    if os.path.isdir(repo):
+        # GPUStack mounts the model as a local directory. Without onnx_dir the
+        # ONNX engine hands the path to hf_hub_download, which rejects it as a
+        # repo id; point it at the graphs inside the mount instead.
+        subfolder = "onnx_int8" if precision == "int8" else "onnx_update"
+        onnx_dir = os.path.join(repo, subfolder)
+        if os.path.isdir(onnx_dir):
+            kwargs["onnx_dir"] = onnx_dir
     return Vieneu(**kwargs)
 
 
