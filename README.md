@@ -92,8 +92,8 @@ Published to Docker Hub by the `Docker` GitHub Actions workflow on every
 `v*` tag:
 
 ```bash
-docker pull phamthanhtanlop92/vieneu-tts-server:v2.0.0-gpu   # CUDA torch
-docker pull phamthanhtanlop92/vieneu-tts-server:v2.0.0-cpu   # torch-free ONNX int8
+docker pull phamthanhtanlop92/vieneu-tts-server:v1.0.2.9-gpu   # CUDA torch
+docker pull phamthanhtanlop92/vieneu-tts-server:v1.0.2.9-cpu   # torch-free ONNX int8
 ```
 
 `latest-gpu` and `latest-cpu` track the newest release. The images carry no

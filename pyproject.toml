@@ -33,8 +33,10 @@ dependencies = [
 
 [project.optional-dependencies]
 # GPU image: the CUDA torch build VieNeu-TTS v3 Turbo runs on. The CPU image
-# stays torch-free and uses the SDK's ONNX path.
-cuda = ["torch==2.8.0"]
+# stays torch-free and uses the SDK's ONNX path. The SDK's PyTorch engine
+# imports transformers for the Qwen3 config, model, and rotary embeddings,
+# which need 4.51 or newer.
+cuda = ["torch==2.8.0", "transformers>=4.51"]
 test = ["pytest>=8", "httpx>=0.27", "pytest-asyncio>=0.23", "ruff>=0.6"]
 
 [project.scripts]

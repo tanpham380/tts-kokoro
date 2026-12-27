@@ -12,6 +12,7 @@ sqlalchemy>=2.0
 
 [cuda]
 torch==2.8.0
+transformers>=4.51
 
 [test]
 pytest>=8

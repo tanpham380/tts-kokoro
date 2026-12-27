@@ -27,6 +27,7 @@ tests/test_audio.py
 tests/test_backend_vieneu.py
 tests/test_config.py
 tests/test_engine.py
+tests/test_hardening.py
 tests/test_production.py
 tests/test_server.py
 tests/test_train.py
