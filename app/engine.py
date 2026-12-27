@@ -409,10 +409,18 @@ class TTSEngine:
                         "cold start took %.1fs, over the %.0fs budget",
                         self._load_seconds,
                         budget,
+                        extra={
+                            "state": "cold_start",
+                            "latency_ms": round(self._load_seconds * 1000, 1),
+                        },
                     )
 
     def load_in_background(self) -> threading.Thread:
-        """Kick off :meth:`load` on a daemon thread and return it."""
+        """Kick off :meth:`load` on a daemon thread and return it.
+
+        Not used at startup anymore: the lifespan loads synchronously before
+        the port opens. Kept for callers that want a non-blocking load.
+        """
         thread = threading.Thread(
             target=self._load_quietly, name="vieneu-load", daemon=True
         )
@@ -496,6 +504,15 @@ class TTSEngine:
         if self._load_error:
             raise APIError(
                 f"the model failed to load: {self._load_error}",
+                status_code=503,
+                code="model_unavailable",
+            )
+        if not self.settings.preload:
+            # PRELOAD=false: nothing will ever load the model, so this is not
+            # a transient "still loading" state.
+            raise APIError(
+                "the model is not loaded (PRELOAD=false); start with "
+                "PRELOAD=true to serve synthesis",
                 status_code=503,
                 code="model_unavailable",
             )

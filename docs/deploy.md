@@ -19,8 +19,9 @@ Import `deploy/gpustack-backend.yaml` on the Inference Backends page (or use
 `deploy/gpustack-backend-source.yaml` for a managed source). Key contract:
 
 - `run_command: uvicorn app.server:app --host 0.0.0.0 --port {{port}} --log-level info`
-- `health_check_path: /v1/models` — `503` while the model loads and warms,
-  `200` once ready. GPUStack marks the instance ready only then.
+- The port opens only after the model is loaded and warm (the lifespan loads
+  synchronously before serving), so `health_check_path: /v1/models` answers
+  `200` from the first probe; GPUStack retries until the port responds.
 - `VIENEU_REPO: "{{model_path}}"`, `SERVED_MODEL_NAME: "{{model_name}}"`.
 - Version `2.0.0` is `custom_framework: cuda`; `2.0.0-cpu` is
   `custom_framework: cpu` with `DEVICE=cpu` and `VIENEU_PRECISION=int8`.
@@ -40,7 +41,7 @@ Startup-only knobs (everything else is `PATCH /v1/config` at runtime):
 | `SERVED_MODEL_NAME` | repo basename | name in `/v1/models` |
 | `DEVICE` | auto | `cuda`, `cpu`, or auto-detect |
 | `VIENEU_PRECISION` | `fp32` | `fp32` (GPU) or `int8` (CPU) |
-| `PRELOAD` / `WARMUP` | true / true | load and warm the model at startup |
+| `PRELOAD` / `WARMUP` | true / true | load and warm the model before the port opens; `PRELOAD=false` serves model-free routes only |
 | `COLD_START_BUDGET_SECONDS` | 120 | warn when load+warmup exceeds it |
 | `VIENEU_WATERMARK` | false | pass `apply_watermark` to the SDK |
 | `DECODE_RETRIES` | 2 | transient decode retries |
@@ -96,7 +97,10 @@ Rules for replica-safe deployment:
 ## Health and readiness
 
 - `/health` — process alive, model load state.
-- `/ready` — `503` until loaded **and** warm; use it as the replica gate.
-- `/v1/models` — GPUStack health check; same loading semantics.
+- `/ready` — `503` until loaded **and** warm; use it as the replica gate. With
+  `PRELOAD=true` it is true from the first request, because the load finishes
+  before the port opens.
+- `/v1/models` — GPUStack health check; `200` once the synchronous startup
+  load and warmup finished.
 - `/metrics`, `/metrics/prometheus` — engine and training metrics, including
   `vieneu_warmup_seconds`, queue depth, cache bytes, and training states.

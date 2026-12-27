@@ -36,7 +36,7 @@ from starlette.staticfiles import StaticFiles
 from . import __version__
 from .audio import AudioError
 from .config import RuntimeConfig, Settings
-from .engine import TTSEngine
+from .engine import EngineError, TTSEngine
 from .logs import install_json_logging
 from .routers import openai_compat, product
 from .routers.context import RouterContext
@@ -154,7 +154,14 @@ def create_app(
             settings.watermark,
         )
         if settings.preload:
-            engine.load_in_background()
+            # Synchronous load: the port opens only after the model is loaded
+            # and warm, so there is no 503 model_loading window. Runs off the
+            # event loop; a failed load is recorded on the engine (synthesis
+            # then sheds 503 model_unavailable) and does not stop startup.
+            try:
+                await asyncio.to_thread(engine.load)
+            except EngineError:
+                logger.exception("model load failed; serving model-free routes")
         stall_task = asyncio.create_task(_stall_monitor())
         yield
         stall_task.cancel()

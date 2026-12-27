@@ -66,6 +66,41 @@ def known_decoder(decoder):
     decoder._samples = lambda text: np.array([0.0, 0.5, -0.5, 1.0], dtype=np.float32)
 
 
+def make_preload_client(
+    tmp_path, *, warmup=True, decoder_factory=None, **settings_overrides
+):
+    """App whose lifespan loads the model synchronously before serving."""
+    settings = Settings(
+        model_path=MODEL_PATH,
+        served_model_name="VieNeu-TTS-v3-Turbo",
+        preload=True,
+        warmup=warmup,
+        queue_timeout=0.0,
+        synthesis_timeout=0.0,
+        max_text_chars=0,
+        cache_max_entries=8,
+        cache_max_bytes=1 << 20,
+        registry_path=str(tmp_path / "voices.json"),
+        train_data_dir=str(tmp_path / "train"),
+        trained_voices_dir=str(tmp_path / "voices"),
+    ).merge(**settings_overrides)
+    registry = VoiceRegistry(
+        path=settings.registry_path, presets=preset_entries(PRESETS)
+    )
+    runtime = RuntimeConfig.from_settings(settings)
+    decoder = FakeDecoder()
+    engine = TTSEngine(
+        settings,
+        registry=registry,
+        runtime=runtime,
+        phonemizer=FakePhonemizer(),
+        decoder_factory=decoder_factory or (lambda _settings, _entry: decoder),
+    )
+    trainer = TrainingService(settings, registry, engine=engine, runtime=runtime)
+    app = create_app(settings, runtime=runtime, engine=engine, trainer=trainer)
+    return TestClient(app), engine, decoder, trainer
+
+
 # -- /v1/models and health ------------------------------------------------------
 
 
@@ -111,6 +146,93 @@ def test_health_ready_live(tmp_path):
     engine.load()
     assert client.get("/health").json()["status"] == "ok"
     assert client.get("/ready").json()["ready"] is True
+
+
+def test_preload_loads_synchronously_before_the_first_request(tmp_path):
+    client, engine, decoder, _trainer = make_preload_client(tmp_path)
+    with client:
+        # The lifespan finished loading and warming before the port accepted
+        # requests: ready from the very first probe, no model_loading window.
+        assert engine.is_loaded
+        assert engine.is_warm
+        assert engine.is_ready
+        ready = client.get("/ready")
+        assert ready.status_code == 200
+        assert ready.json()["ready"] is True
+        health = client.get("/health")
+        assert health.status_code == 200
+        assert health.json()["status"] == "ok"
+        assert client.get("/v1/models").status_code == 200
+        # The first synthesis request succeeds: never a 503 model_loading.
+        known_decoder(decoder)
+        response = client.post(
+            "/v1/audio/speech",
+            json={"input": "Xin chào.", "response_format": "pcm"},
+        )
+        assert response.status_code == 200
+        assert response.content == to_pcm16le(
+            np.array([0.0, 0.5, -0.5, 1.0], dtype=np.float32)
+        )
+
+
+def test_preload_blocks_serving_until_load_finishes(tmp_path):
+    gate = threading.Event()
+    started = threading.Event()
+
+    def factory(_settings, _entry):
+        started.set()
+        assert gate.wait(timeout=5)
+        return FakeDecoder()
+
+    client, engine, _decoder, _trainer = make_preload_client(
+        tmp_path, decoder_factory=factory
+    )
+    served: dict[str, int] = {}
+
+    def serve() -> None:
+        with client:
+            served["ready"] = client.get("/ready").status_code
+            served["speech"] = client.post(
+                "/v1/audio/speech",
+                json={"input": "Xin chào.", "response_format": "pcm"},
+            ).status_code
+
+    thread = threading.Thread(target=serve)
+    thread.start()
+    # The load started but has not finished: the lifespan has not yielded, so
+    # the port answers nothing yet.
+    assert started.wait(timeout=5)
+    time.sleep(0.2)
+    assert thread.is_alive()
+    assert served == {}
+    gate.set()
+    thread.join(timeout=5)
+    assert not thread.is_alive()
+    assert served == {"ready": 200, "speech": 200}
+    assert engine.is_ready
+
+
+def test_no_preload_serves_model_free_routes_and_sheds_synthesis(tmp_path):
+    client, engine, _decoder, _trainer = make_client(tmp_path, load=False)
+    with client:
+        # Model-free routes answer without the model.
+        health = client.get("/health")
+        assert health.status_code == 200
+        assert health.json()["status"] == "loading"
+        assert client.get("/live").json() == {"live": True}
+        assert client.get("/v1/voices").status_code == 200
+        assert client.get("/v1/config").status_code == 200
+        assert client.get("/metrics").status_code == 200
+        # Probe semantics unchanged: not ready, and the model list sheds.
+        assert client.get("/ready").status_code == 503
+        models = client.get("/v1/models")
+        assert models.status_code == 503
+        assert models.json()["error"]["code"] == "model_loading"
+        # Synthesis sheds 503 model_unavailable: nothing will load the model.
+        speech = client.post("/v1/audio/speech", json={"input": "Xin chào."})
+        assert speech.status_code == 503
+        assert speech.json()["error"]["code"] == "model_unavailable"
+        assert engine.is_loaded is False
 
 
 # -- POST /v1/audio/speech -------------------------------------------------------

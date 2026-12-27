@@ -32,9 +32,12 @@ ONNX graphs under onnxruntime. Trained (merged LoRA) voices are refused with
 
 `deploy/gpustack-backend.yaml` and `deploy/gpustack-backend-source.yaml` define
 the custom backend `VieNeu-TTS-v3-Turbo-custom`. The run command is
-`uvicorn app.server:app --host 0.0.0.0 --port {{port}} --log-level info`;
-`health_check_path: /v1/models` answers `503` while the model loads and `200`
-once warm. `VIENEU_REPO: "{{model_path}}"` and `SERVED_MODEL_NAME:
+`uvicorn app.server:app --host 0.0.0.0 --port {{port}} --log-level info`. The
+server loads the model and warms it **synchronously before the port opens**, so
+`health_check_path: /v1/models` answers `200` from the first probe; GPUStack
+retries the check until the port responds. `PRELOAD=false` remains available
+for model-free deployments: health, models, voices, config and metrics serve,
+synthesis sheds `503`. `VIENEU_REPO: "{{model_path}}"` and `SERVED_MODEL_NAME:
 "{{model_name}}"` reach the server through the environment. Every `/v1/*`
 route answers verbatim under the Generic Proxy prefix `/model/proxy/<route>/`.
 
