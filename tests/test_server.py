@@ -35,6 +35,7 @@ def make_client(tmp_path, *, load=True, **settings_overrides):
         warmup=False,
         synthesis_timeout=0.0,
         max_text_chars=0,
+        babble_guard=False,
         cache_max_entries=8,
         cache_max_bytes=1 << 20,
         registry_path=str(tmp_path / "voices.json"),
@@ -76,6 +77,7 @@ def make_preload_client(
         warmup=warmup,
         synthesis_timeout=0.0,
         max_text_chars=0,
+        babble_guard=False,
         cache_max_entries=8,
         cache_max_bytes=1 << 20,
         registry_path=str(tmp_path / "voices.json"),
@@ -657,6 +659,34 @@ def test_ws_session_update_sets_temperature(tmp_path):
         assert updated["session"]["temperature"] == 1.4
 
 
+def test_ws_first_clause_flushes_before_the_terminator(tmp_path):
+    client, _engine, decoder, _trainer = make_client(tmp_path)
+    known_decoder(decoder)
+    with client.websocket_connect("/v1/realtime") as ws:
+        assert ws.receive_json()["type"] == "session.created"
+        ws.send_json(
+            {
+                "type": "input_text.append",
+                "text": "Chào bạn, hôm nay trời rất đẹp và chúng ta cùng đi chơi",
+            }
+        )
+        for _ in range(100):
+            if decoder.calls:
+                break
+            time.sleep(0.02)
+        assert decoder.calls, "the first clause never reached the decoder"
+        # The opening clause leaves at the comma, before any terminator.
+        assert decoder.calls[0][0] == "Chào bạn,"
+        ws.send_json({"type": "input_text.append", "text": " xong."})
+        for _ in range(100):
+            if len(decoder.calls) >= 2:
+                break
+            time.sleep(0.02)
+        assert len(decoder.calls) >= 2
+        assert decoder.calls[1][0].startswith("hôm nay")
+        ws.send_json({"type": "end"})
+
+
 def test_ws_session_cap_refuses_extra_sessions(tmp_path):
     from starlette.websockets import WebSocketDisconnect
 
@@ -706,6 +736,7 @@ def test_warmup_marks_ready_and_reports_seconds(tmp_path):
         preload=False,
         synthesis_timeout=0.0,
         max_text_chars=0,
+        babble_guard=False,
         registry_path=str(tmp_path / "voices.json"),
         train_data_dir=str(tmp_path / "train"),
         trained_voices_dir=str(tmp_path / "voices"),

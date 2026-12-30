@@ -7,6 +7,7 @@ from fakes import FakeSDK
 from app.backends.vieneu import (
     SAMPLE_RATE,
     SDK_CHUNK_CHARS,
+    SpeakerProfileCache,
     VieNeuDecoder,
     VieNeuPhonemizer,
     fit_text,
@@ -74,11 +75,6 @@ def test_decoder_forwards_temperature_to_the_sdk():
 
 
 def test_decoder_resamples_after_decode_and_leaves_speed_one_untouched():
-    from app.audio import ffmpeg_available
-
-    if not ffmpeg_available():
-        pytest.skip("ffmpeg not on PATH")
-
     class _ToneSDK:
         """Returns a 440 Hz tone so the speed path is checkable by pitch."""
 
@@ -87,7 +83,8 @@ def test_decoder_resamples_after_decode_and_leaves_speed_one_untouched():
 
         def infer(self, text: str, **kwargs) -> np.ndarray:
             self.calls.append(kwargs)
-            t = np.arange(4800, dtype=np.float64) / 4800.0
+            # 0.1 s of 440 Hz at the decoder's real 48 kHz rate.
+            t = np.arange(4800, dtype=np.float64) / 48000.0
             return (0.5 * np.sin(2 * np.pi * 440 * t)).astype(np.float32)
 
     sdk = _ToneSDK()
@@ -119,6 +116,75 @@ def test_decoder_stream_yields_float32_chunks():
 def test_split_sentences_keeps_terminators_attached():
     parts = split_sentences("Câu một. Câu hai!\nCâu ba?")
     assert parts == ["Câu một.", "Câu hai!", "Câu ba?"]
+
+
+def test_split_sentences_spares_decimals_abbreviations_and_urls():
+    # Decimals never break: the period has no whitespace after it.
+    assert split_sentences("Nó là 3.14 và 1.000 đồng.") == ["Nó là 3.14 và 1.000 đồng."]
+    # Abbreviation periods do not break the sentence.
+    assert split_sentences("Sống ở TP.HCM nay.") == ["Sống ở TP.HCM nay."]
+    assert split_sentences("Dr. Smith nói. Rồi.") == ["Dr. Smith nói.", "Rồi."]
+    # URLs do not break.
+    assert split_sentences("Xem https://vieneu.io/a.b rồi.") == [
+        "Xem https://vieneu.io/a.b rồi."
+    ]
+    # v.v. has no space after its periods, so it never breaks either.
+    assert split_sentences("Nhiều thứ v.v. cả.") == ["Nhiều thứ v.v. cả."]
+
+
+def test_clause_end_finds_the_first_clause_break():
+    from app.backends.vieneu import clause_end
+
+    assert clause_end("Chào bạn, hôm nay trời đẹp.") == len("Chào bạn,")
+    assert clause_end("Không có ngắt ở đây nhé") is None
+
+
+class _EnrollingSDK(FakeSDK):
+    """FakeSDK plus the enrollment surface the real SDK has."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.enrolled: list[tuple[str, str]] = []
+        self.removed: list[str] = []
+
+    def add_voice(self, name: str, ref_audio: str, **kwargs) -> None:
+        self.enrolled.append((name, ref_audio))
+
+    def remove_voice(self, name: str, save: bool = False) -> None:
+        self.removed.append(name)
+
+
+def test_speaker_profile_cache_enrolls_once_and_reuses(tmp_path):
+    sdk = _EnrollingSDK()
+    decoder = VieNeuDecoder("repo", sdk=sdk)
+    ref = tmp_path / "ref.wav"
+    ref.write_bytes(b"RIFFxxxxWAVEfmt ")
+    decoder.decode("A.", "Hải Đăng", 1.0, ref_audio=str(ref))
+    decoder.decode("B.", "Hải Đăng", 1.0, ref_audio=str(ref))
+    decoder.decode("C.", "Hải Đăng", 1.0, ref_audio=str(ref))
+    # One enrollment for three requests with the same reference.
+    assert len(sdk.enrolled) == 1
+    handle = sdk.enrolled[0][0]
+    assert handle.startswith("_clone_")
+    assert sdk.calls[0][2]["voice"] == handle
+    assert "ref_audio" not in sdk.calls[0][2]
+    stats = decoder.speakers.stats()
+    assert stats == {"entries": 1, "hits": 2, "misses": 1, "evictions": 0}
+
+
+def test_speaker_profile_cache_evicts_lru_and_calls_remove(tmp_path):
+    sdk = _EnrollingSDK()
+    decoder = VieNeuDecoder("repo", sdk=sdk)
+    decoder.speakers = SpeakerProfileCache(max_entries=2)
+    refs = []
+    for i in range(3):
+        ref = tmp_path / f"ref{i}.wav"
+        ref.write_bytes(bytes([i]) * 16)
+        refs.append(str(ref))
+        decoder.decode("A.", "Hải Đăng", 1.0, ref_audio=str(ref))
+    # Third enrollment evicted the first.
+    assert decoder.speakers.stats()["evictions"] == 1
+    assert sdk.removed == [sdk.enrolled[0][0]]
 
 
 def test_fit_text_splits_over_limit_at_clause_breaks():

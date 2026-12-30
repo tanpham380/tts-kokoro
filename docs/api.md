@@ -103,7 +103,7 @@ Client messages:
 | Message | Meaning |
 |---|---|
 | `{"type":"session.update","session":{"voice":...,"speed":...,"response_format":...,"sample_rate":...,"temperature":...}}` | negotiate per-session parameters (`sample_rate` picks the telephony band, `temperature` the prosodic variation) |
-| `{"type":"input_text.append","text":...}` | add text; flushed at a sentence terminator or past 400 chars |
+| `{"type":"input_text.append","text":...}` | add text; the turn's first clause flushes early at `, ; : —` once ≥ 6 words (or 30 chars) are buffered, later chunks wait for a sentence terminator or 400 chars |
 | `{"type":"response.create"}` | flush the buffer immediately |
 | `{"type":"response.cancel"}` | instant barge-in: drops the running job |
 | `{"type":"end"}` | finish and close |

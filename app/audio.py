@@ -73,60 +73,76 @@ def to_pcm16le(samples: np.ndarray) -> bytes:
     return ints.tobytes()
 
 
+#: WSOLA window: ~21 ms at 48 kHz, the range where vowel phase stays coherent.
+_WSOLA_WINDOW = 1024
+#: WSOLA synthesis hop: 512 samples (~10.7 ms) at 48 kHz.
+_WSOLA_SYNTH_HOP = 512
+#: WSOLA similarity search radius in samples (~5.3 ms at 48 kHz).
+_WSOLA_SEARCH = 256
+
+
+def _wsola(samples: np.ndarray, speed: float, sample_rate: int = 48000) -> np.ndarray:
+    """Waveform-Similarity Overlap-Add stretch: duration by ``1/speed``, pitch kept.
+
+    Each output frame is the input window whose leading ``win - synth_hop``
+    samples best match the previous frame's trailing samples (normalized
+    cross-correlation over a ±256 sample tolerance), overlap-added with a
+    Hann synthesis window. Matching the overlap region keeps the vocal phase
+    continuous across frames, so the pitch never shifts; whole-window
+    correlation drifts and plain index interpolation shifts it outright.
+    """
+    win = _WSOLA_WINDOW
+    synth_hop = _WSOLA_SYNTH_HOP
+    overlap = win - synth_hop
+    analysis_hop = max(1, round(synth_hop * speed))
+    if samples.size < win:
+        return samples
+    hann = np.hanning(win).astype(np.float32)
+    target = max(1, round(samples.size * synth_hop / analysis_hop))
+    out = np.zeros(target + win, dtype=np.float32)
+    last: int | None = None
+    src = 0
+    pos = 0
+    while pos < target:
+        base = min(src, samples.size - win)
+        if last is None:
+            best = base
+        else:
+            ref = samples[last + synth_hop : last + win]
+            lo = max(0, base - _WSOLA_SEARCH)
+            hi = min(samples.size - win, base + _WSOLA_SEARCH)
+            candidates = np.arange(lo, hi + 1)
+            views = np.lib.stride_tricks.sliding_window_view(samples, overlap)[
+                candidates
+            ]
+            num = views @ ref
+            den = np.sqrt((views * views).sum(axis=1)) * np.sqrt(ref @ ref) + 1e-9
+            corr = num / den
+            # Among near-maximal matches prefer the one closest to the
+            # expected position: a periodic signal correlates with itself
+            # one period away, and that alias would drift the pitch.
+            peak = corr.max()
+            near = np.flatnonzero(corr >= 0.98 * peak)
+            best = int(candidates[near[np.argmin(np.abs(candidates[near] - base))]])
+        out[pos : pos + win] += samples[best : best + win] * hann
+        last = best
+        pos += synth_hop
+        src += analysis_hop
+    return out[:target].astype(np.float32)
+
+
 def resample_time(
     samples: np.ndarray, speed: float, sample_rate: int = 48000
 ) -> np.ndarray:
-    """Change duration without moving the pitch, via ``ffmpeg -af atempo``.
+    """Pitch-preserving time stretch (WSOLA). ``speed > 1`` is faster/shorter.
 
-    Linear interpolation over the sample index scales the duration but drags
-    the pitch with it (speed 1.5 turns a voice into a chipmunk). ``atempo``
-    is a phase-based time stretch that keeps the pitch. ``speed == 1.0``
-    returns the input unchanged, so the native output stays byte-exact.
-    ``atempo`` accepts 0.5..100 per instance, so slower speeds chain filters.
+    Output length scales by ``1/speed`` while the vocal pitch stays put; the
+    native path (``speed == 1.0``) returns the input unchanged, byte-exact.
     This is the opt-in speed path recorded in ``docs/rules/native-output.md``.
     """
     if speed == 1.0 or samples.size == 0:
         return samples
-    filters: list[str] = []
-    remaining = speed
-    while remaining < 0.5:
-        filters.append("atempo=0.5")
-        remaining /= 0.5
-    filters.append(f"atempo={remaining:g}")
-    proc = subprocess.run(
-        [
-            "ffmpeg",
-            "-v",
-            "error",
-            "-f",
-            "f32le",
-            "-ar",
-            str(sample_rate),
-            "-ac",
-            "1",
-            "-i",
-            "pipe:0",
-            "-af",
-            ",".join(filters),
-            "-f",
-            "f32le",
-            "-ar",
-            str(sample_rate),
-            "-ac",
-            "1",
-            "pipe:1",
-        ],
-        input=samples.astype("<f4").tobytes(),
-        capture_output=True,
-        timeout=600.0,
-        check=False,
-    )
-    if proc.returncode != 0:
-        detail = proc.stderr.decode("utf-8", "replace").strip()
-        raise AudioError(f"ffmpeg atempo failed: {detail}")
-    return np.ascontiguousarray(
-        np.frombuffer(proc.stdout, dtype="<f4"), dtype=np.float32
-    )
+    return _wsola(samples, speed, sample_rate)
 
 
 def resample_rate(samples: np.ndarray, src_rate: int, dst_rate: int) -> np.ndarray:
@@ -140,12 +156,59 @@ def resample_rate(samples: np.ndarray, src_rate: int, dst_rate: int) -> np.ndarr
     """
     if dst_rate == src_rate or samples.size == 0:
         return samples
-    import soxr
+    try:
+        import soxr
 
-    out = soxr.resample(
-        samples.astype(np.float32), src_rate, dst_rate, quality="soxr_hq"
-    )
+        out = soxr.resample(
+            samples.astype(np.float32), src_rate, dst_rate, quality="soxr_hq"
+        )
+    except ImportError:
+        out = _lowpass_resample(samples, src_rate, dst_rate)
     return np.ascontiguousarray(out, dtype=np.float32)
+
+
+def _lowpass_resample(samples: np.ndarray, src_rate: int, dst_rate: int) -> np.ndarray:
+    """Windowed-sinc fallback when soxr is absent: low-pass, then interpolate.
+
+    The cutoff sits at ``0.45 * min(src, dst)`` so everything above the
+    output Nyquist is removed before the rate change; without that filter a
+    6x drop aliases fricatives into metal.
+    """
+    cutoff = 0.45 * min(src_rate, dst_rate)
+    taps = 65
+    n = np.arange(taps, dtype=np.float64) - (taps - 1) / 2
+    kernel = np.sinc(2 * cutoff / src_rate * n) * np.hanning(taps)
+    kernel /= kernel.sum()
+    filtered = np.convolve(samples.astype(np.float64), kernel, mode="same")
+    new_len = max(1, round(samples.size * dst_rate / src_rate))
+    src = np.arange(new_len, dtype=np.float64) * (src_rate / dst_rate)
+    idx = np.floor(src).astype(np.int64)
+    frac = (src - idx).astype(np.float32)
+    idx_next = np.minimum(idx + 1, filtered.size - 1)
+    out = filtered[idx] * (1.0 - frac) + filtered[idx_next] * frac
+    return out.astype(np.float32)
+
+
+def crossfade_seam(
+    prev_tail: np.ndarray, cur: np.ndarray, fade_samples: int
+) -> np.ndarray:
+    """Raised-cosine overlap-add blend across one chunk seam.
+
+    ``fade_samples == 0`` returns the plain concatenation, byte-exact: the
+    native output contract. When positive (``SEAM_SMOOTH_MS``), the last and
+    first ``fade_samples`` of the two groups are blended with a raised cosine
+    so a DC step at the seam cannot click.
+    """
+    if fade_samples <= 0 or prev_tail.size == 0 or cur.size == 0:
+        return np.concatenate([prev_tail, cur])
+    n = min(fade_samples, prev_tail.size, cur.size)
+    ramp = (0.5 - 0.5 * np.cos(np.linspace(0, np.pi, n, dtype=np.float32))).astype(
+        np.float32
+    )
+    head = prev_tail[-n:]
+    tail = cur[:n]
+    blend = head * (1.0 - ramp) + tail * ramp
+    return np.concatenate([prev_tail[:-n], blend, cur[n:]])
 
 
 def pcm16le_to_float32(data: bytes) -> np.ndarray:

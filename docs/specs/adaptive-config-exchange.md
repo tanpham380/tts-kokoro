@@ -96,6 +96,10 @@ Xoá tên cũ: `start`, `append`, `flush`, `cancel`, `ready`,
   - **Nở** lên `min(CHUNK_MAX, target*1.25)` khi `queued == 0` và
     `ttfa_ewma < 0.15s` và `rtf < 0.9`.
   - Ngược lại giữ nguyên (trễ hồi quy, không dao động).
+- `_acquire()` trả về độ sâu hàng đợi thuần tuý (số job đã xếp hàng trước khi
+  job này vào hàng), không cộng job đang chạy: request không phải chờ trả về
+  `0`, nhờ đó nhánh **nở** của controller sống lại (trước đây `_acquire` trả
+  `active + queued ≥ 1` nên target chỉ co xuống 100 rồi kẹt mãi).
 - Trần: `CHUNK_MIN=100`, `CHUNK_MAX=510` (rune); giá trị khởi động từ hằng
   `CHUNK_TARGET_PHONEMES` (mặc định 200), kẹp trong [100, 510].
 - Engine dùng `controller.target` trong `_chunks_for`; luật cứng

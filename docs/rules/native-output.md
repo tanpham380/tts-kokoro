@@ -12,12 +12,10 @@ The model's 48 kHz audio reaches the client unfiltered. This is the one contract
 
 ## Opt-in seam smoothing (recorded decision)
 
-Boundary smoothing exists as an opt-in only and is **OFF by default**, so plain concatenation remains the default behaviour. It is enabled per deployment with `SEAM_FADE` and `SEAM_TRIM`:
+Boundary smoothing exists as an opt-in only and is **OFF by default**, so plain concatenation remains the default behaviour. It is enabled per deployment with `SEAM_SMOOTH_MS` (milliseconds, default `0`):
 
-- `SEAM_FADE` applies a raised-cosine fade-out to a chunk tail and fade-in to the next chunk head over `SeamFadeMs` (default 4 ms) to remove clicks at a seam.
-- `SEAM_TRIM` trims silence below `SeamTrimRMS` at the seam, capped so it never clips a spoken Vietnamese word. The two flags are independent.
-
-With both flags off, the output is byte-identical to plain concatenation.
+- `SEAM_SMOOTH_MS > 0` (e.g. `5`) applies `crossfade_seam` between adjacent decoded groups: a raised-cosine overlap-add blend over the last and first `SEAM_SMOOTH_MS / 1000 * 48000` samples of the two groups, removing DC-step clicks at chunk seams. The blend consumes the overlap, so the output is that many samples shorter per seam.
+- `SEAM_SMOOTH_MS = 0` (the default) is plain concatenation: byte-identical to the native output.
 
 ## Watermark and consent (recorded decision)
 
@@ -32,11 +30,14 @@ With both flags off, the output is byte-identical to plain concatenation.
 
 - The SDK's v3 Turbo has no `speed` argument. When a client sends
   `speed != 1.0`, the server applies a pitch-preserving time stretch
-  (`ffmpeg -af atempo`, chained 0.5 filters below 0.5x) to the decoded
-  48 kHz float32 array after decode. Linear interpolation over the sample
-  index was the first attempt: it scaled duration but dragged the pitch
-  with it (speed 1.5 = chipmunk). This is the only processing stage the
-  `speed` parameter adds.
+  (WSOLA: 1024-sample Hann window, 512-sample synthesis hop, analysis hop
+  `round(512 * speed)`, ±256-sample overlap-region cross-correlation, pure
+  NumPy) to the decoded 48 kHz float32 array after decode. Linear
+  interpolation was the first attempt: it scaled duration but dragged the
+  pitch with it (speed 1.5 = chipmunk); `ffmpeg -af atempo` was the second.
+  WSOLA aligns each frame's leading overlap with the previous frame's
+  trailing samples, keeping the vocal phase continuous, so the pitch never
+  shifts. This is the only processing stage the `speed` parameter adds.
 - `speed == 1.0` (the default) leaves the native output untouched: plain
   concatenation, no resampling.
 - The resampling stage is opt-in per request and recorded here before
@@ -47,9 +48,11 @@ With both flags off, the output is byte-identical to plain concatenation.
 - Phone systems run 8 or 16 kHz while the backbone emits 48 kHz. The
   `sample_rate` extension (`48000|24000|16000|8000`, HTTP body or WS
   `session.update`) resamples at the edge with soxr's anti-aliased
-  resampler after the speed stage, per chunk and per file. Linear
-  interpolation was the first attempt: a 6x drop without a low-pass turns
-  fricatives into metal.
+  resampler (`quality="soxr_hq"`) after the speed stage, per chunk and per
+  file. When `soxr` is not installed, a windowed-sinc low-pass at
+  `0.45 * min(src, dst)` runs before interpolation. Linear interpolation
+  was the first attempt: a 6x drop without a low-pass turns fricatives
+  into metal.
 - `sample_rate` absent or `48000` leaves the native output untouched: plain
   concatenation, no resampling.
 - The cache key carries the output rate, so a 16 kHz response never serves a

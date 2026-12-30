@@ -30,6 +30,7 @@ def make_engine(tmp_path, **overrides):
         warmup=False,
         synthesis_timeout=0.0,
         max_text_chars=0,
+        babble_guard=False,
         cache_max_entries=8,
         cache_max_bytes=1 << 20,
         registry_path=str(tmp_path / "voices.json"),
@@ -216,6 +217,84 @@ def test_idle_request_grows_the_adaptive_target(tmp_path):
     engine.synthesize("Xin chào.", voice="Hải Đăng")
     assert engine._adaptive.snapshot()["last_action"] == "grow"
     assert engine._adaptive.target > before
+
+
+def test_babble_guard_retries_once_at_lower_temperature(tmp_path):
+    engine, decoder = make_engine(tmp_path, babble_guard=True)
+    # Runaway audio: 30 s for a two-word text trips the max bound.
+    decoder._samples = lambda text: np.full(48000 * 30, 0.25, dtype=np.float32)
+    temps: list[float] = []
+    real_decode = decoder.decode
+
+    def spy(text, voice, speed, ref=None, temperature=0.8):
+        temps.append(temperature)
+        return real_decode(text, voice, speed, ref, temperature)
+
+    decoder.decode = spy
+    engine.synthesize("Xin chào cả nhà.", voice="Hải Đăng")
+    assert temps == [0.8, 0.55]
+    assert engine._counters.babble_retries == 1
+
+
+def test_babble_guard_retries_on_silence(tmp_path):
+    engine, decoder = make_engine(tmp_path, babble_guard=True)
+    decoder._samples = lambda text: np.zeros(4800, dtype=np.float32)
+    engine.synthesize("Xin chào cả nhà.", voice="Hải Đăng")
+    assert engine._counters.babble_retries == 1
+
+
+def _wait_queued(engine, depth, timeout=5.0):
+    """Block until ``depth`` jobs wait in the gate; fail loudly otherwise."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if engine._queued >= depth:
+            return
+        time.sleep(0.01)
+    raise AssertionError(f"only {engine._queued} of {depth} waiters queued")
+
+
+def test_interactive_preempts_queued_bulk(tmp_path):
+    engine, decoder = make_engine(tmp_path)
+    decoder.gate = threading.Event()
+    holder = threading.Thread(target=engine.synthesize, args=("hold.",), daemon=True)
+    holder.start()
+    assert decoder.entered.wait(2.0)
+    bulk = threading.Thread(target=engine.synthesize, args=("bulk.",), daemon=True)
+    bulk.start()
+    time.sleep(0.1)
+    interactive = threading.Thread(
+        target=engine.synthesize, args=("live.",), kwargs={"priority": 0}, daemon=True
+    )
+    interactive.start()
+    _wait_queued(engine, 2)
+    decoder.gate.set()
+    holder.join(timeout=5)
+    interactive.join(timeout=5)
+    bulk.join(timeout=5)
+    calls = [call[0] for call in decoder.calls]
+    assert calls.index("live.") < calls.index("bulk.")
+
+
+def test_aged_bulk_waiter_is_not_starved(tmp_path):
+    engine, decoder = make_engine(tmp_path, bulk_aging_seconds=0.1)
+    decoder.gate = threading.Event()
+    holder = threading.Thread(target=engine.synthesize, args=("hold.",), daemon=True)
+    holder.start()
+    assert decoder.entered.wait(2.0)
+    bulk = threading.Thread(target=engine.synthesize, args=("bulk.",), daemon=True)
+    bulk.start()
+    time.sleep(0.3)  # past the aging threshold
+    interactive = threading.Thread(
+        target=engine.synthesize, args=("live.",), kwargs={"priority": 0}, daemon=True
+    )
+    interactive.start()
+    _wait_queued(engine, 2)
+    decoder.gate.set()
+    holder.join(timeout=5)
+    bulk.join(timeout=5)
+    interactive.join(timeout=5)
+    calls = [call[0] for call in decoder.calls]
+    assert calls.index("bulk.") < calls.index("live.")
 
 
 def test_adaptive_target_controls_the_group_size(tmp_path):

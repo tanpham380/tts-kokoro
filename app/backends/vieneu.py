@@ -17,11 +17,13 @@ nothing here strips or re-tags English spans.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
-import re
 import threading
-from collections.abc import Iterator
+from collections import OrderedDict
+from collections.abc import Callable, Iterator
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -43,7 +45,65 @@ SDK_CHUNK_CHARS = 160
 
 #: Sentence terminators the splitter breaks on. The terminator stays with the
 #: sentence it ends.
-_SENTENCE_END = re.compile(r"(?<=[.!?…])\s+|(?<=[.!?…])$|\n+")
+_TERM = ".!?…"
+#: Clause breaks the WS first-clause flush may cut on.
+_CLAUSE_BREAKS = ",;:—"
+#: Tokens whose periods never end a sentence: "TP.HCM", "P. Nguyễn", "Dr.",
+#: "Mr.", "Mrs.", "St.". ("v.v." needs no entry: its periods have no space
+#: after them, and the splitter requires whitespace or end-of-text.)
+_ABBREV = {"tp", "p", "q", "mr", "mrs", "dr", "st", "ts", "gs", "kg", "v"}
+
+
+def _split_allowed(word: str, before: str) -> bool:
+    """False for abbreviation and URL periods, true for real sentence ends."""
+    if "://" in before:
+        return False
+    parts = [p for p in word.lower().rstrip(_TERM).split(".") if p]
+    return not any(p in _ABBREV for p in parts)
+
+
+def sentence_end_positions(text: str) -> list[int]:
+    """End offsets (exclusive) of sentence boundaries; terminators stay left.
+
+    Decimals ("3.14", "1.000") never match: a period between digits has no
+    whitespace after it. Abbreviation and URL periods are filtered by
+    :func:`_split_allowed`. Newlines always break.
+    """
+    ends: list[int] = []
+    n = len(text)
+    i = 0
+    while i < n:
+        ch = text[i]
+        if ch == "\n":
+            ends.append(i + 1)
+            i += 1
+            continue
+        if ch in _TERM:
+            j = i
+            while j < n and text[j] in _TERM:
+                j += 1
+            if (j == n or text[j].isspace()) and _split_allowed(
+                text[:i].rsplit(" ", 1)[-1], text[:i]
+            ):
+                ends.append(j)
+            i = j
+            continue
+        i += 1
+    return ends
+
+
+def clause_end(text: str) -> int | None:
+    """Offset after the first clause break before the first sentence end.
+
+    Used by the WebSocket first-clause flush: the opening clause of a turn
+    leaves early while the rest waits for a full terminator.
+    """
+    ends = sentence_end_positions(text)
+    limit = ends[0] if ends else len(text)
+    for i, ch in enumerate(text[:limit]):
+        if ch in _CLAUSE_BREAKS:
+            return i + 1
+    return None
 
 
 def _resolve_onnx_dir(repo: str, precision: str) -> str | None:
@@ -178,6 +238,69 @@ def _default_pipeline() -> Any:
     return SEAPipeline(lang="vi")
 
 
+def ref_fingerprint(ref_audio: str) -> str:
+    """blake2b of the reference content; the URL string when it is not a file."""
+    try:
+        data = Path(ref_audio).read_bytes()
+    except OSError:
+        data = ref_audio.encode("utf-8")
+    return hashlib.blake2b(data, digest_size=16).hexdigest()
+
+
+class SpeakerProfileCache:
+    """Thread-safe LRU of enrolled clone speakers, keyed by reference hash.
+
+    A clone reference costs a denoise + speaker-encode pass on every decode;
+    enrolling it once under an internal handle and reusing that handle skips
+    the pass for every later chunk and request. Eviction calls the SDK's
+    ``remove_voice`` when it has one.
+    """
+
+    def __init__(self, max_entries: int = 128) -> None:
+        self.max_entries = max_entries
+        self._entries: OrderedDict[str, str] = OrderedDict()
+        self._lock = threading.Lock()
+        self.hits = 0
+        self.misses = 0
+        self.evictions = 0
+
+    def get(self, fingerprint: str) -> str | None:
+        with self._lock:
+            handle = self._entries.get(fingerprint)
+            if handle is None:
+                self.misses += 1
+                return None
+            self._entries.move_to_end(fingerprint)
+            self.hits += 1
+            return handle
+
+    def put(
+        self,
+        fingerprint: str,
+        handle: str,
+        on_evict: Callable[[str], None] | None = None,
+    ) -> None:
+        with self._lock:
+            if fingerprint in self._entries:
+                self._entries.move_to_end(fingerprint)
+                return
+            self._entries[fingerprint] = handle
+            while len(self._entries) > self.max_entries:
+                _, evicted = self._entries.popitem(last=False)
+                self.evictions += 1
+                if on_evict is not None:
+                    on_evict(evicted)
+
+    def stats(self) -> dict[str, int]:
+        with self._lock:
+            return {
+                "entries": len(self._entries),
+                "hits": self.hits,
+                "misses": self.misses,
+                "evictions": self.evictions,
+            }
+
+
 class VieNeuDecoder:
     """One ``vieneu.Vieneu(mode="v3turbo")`` instance per loaded model.
 
@@ -206,6 +329,30 @@ class VieNeuDecoder:
         self._sdk = (
             sdk if sdk is not None else _build_sdk(backbone_repo, precision, device)
         )
+        #: Enrolled clone speakers, keyed by reference fingerprint.
+        self.speakers = SpeakerProfileCache()
+
+    def _resolve_speaker(
+        self, voice: str, ref_audio: str | None
+    ) -> tuple[str, str | None]:
+        """Return ``(voice, ref_audio)`` for one decode, enrolling clones once.
+
+        When the SDK exposes ``add_voice`` the reference is enrolled under an
+        internal handle the first time and reused afterwards; when it does
+        not (fake doubles) the reference passes through untouched.
+        """
+        if not ref_audio:
+            return voice, None
+        fingerprint = ref_fingerprint(ref_audio)
+        handle = self.speakers.get(fingerprint)
+        if handle is not None:
+            return handle, None
+        handle = f"_clone_{fingerprint[:16]}"
+        if hasattr(self._sdk, "add_voice"):
+            self._sdk.add_voice(handle, ref_audio)
+            self.speakers.put(fingerprint, handle, on_evict=self._sdk.remove_voice)
+            return handle, None
+        return voice, ref_audio
 
     def decode(
         self,
@@ -223,14 +370,15 @@ class VieNeuDecoder:
         lets the SDK re-split a grouped chunk at sentence boundaries and insert
         its natural pauses; ``temperature`` drives the backbone sampling.
         """
+        speaker, reference = self._resolve_speaker(voice, ref_audio)
         kwargs: dict[str, Any] = {
-            "voice": voice,
+            "voice": speaker,
             "apply_watermark": self.watermark,
             "max_chars": SDK_CHUNK_CHARS,
             "temperature": temperature,
         }
-        if ref_audio:
-            kwargs["ref_audio"] = ref_audio
+        if reference:
+            kwargs["ref_audio"] = reference
         audio = self._sdk.infer(text, **kwargs)
         return _resample(np.asarray(audio, dtype=np.float32), speed)
 
@@ -247,14 +395,15 @@ class VieNeuDecoder:
         Each chunk is resampled independently when ``speed != 1.0``; at
         1.0 the SDK's chunks are yielded unchanged.
         """
+        speaker, reference = self._resolve_speaker(voice, ref_audio)
         kwargs: dict[str, Any] = {
-            "voice": voice,
+            "voice": speaker,
             "apply_watermark": self.watermark,
             "max_chars": SDK_CHUNK_CHARS,
             "temperature": temperature,
         }
-        if ref_audio:
-            kwargs["ref_audio"] = ref_audio
+        if reference:
+            kwargs["ref_audio"] = reference
         for chunk in self._sdk.infer_stream(text, **kwargs):
             yield _resample(np.asarray(chunk, dtype=np.float32), speed)
 
@@ -273,14 +422,15 @@ class VieNeuDecoder:
         the batch. On CPU/ONNX the SDK runs them sequentially anyway. Each
         result is resampled when ``speed != 1.0``.
         """
+        speaker, reference = self._resolve_speaker(voice, ref_audio)
         kwargs: dict[str, Any] = {
-            "voice": voice,
+            "voice": speaker,
             "apply_watermark": self.watermark,
             "max_chars": SDK_CHUNK_CHARS,
             "temperature": temperature,
         }
-        if ref_audio:
-            kwargs["ref_audio"] = ref_audio
+        if reference:
+            kwargs["ref_audio"] = reference
         results = self._sdk.infer_batch(texts, **kwargs)
         return [
             _resample(np.asarray(item, dtype=np.float32), speed) for item in results
@@ -310,7 +460,16 @@ def split_sentences(text: str) -> list[str]:
     Newlines also break. The frontend has already expanded numbers, dates and
     units, so what remains is prose the splitter can trust.
     """
-    parts = [p.strip() for p in _SENTENCE_END.split(text) if p and p.strip()]
+    parts: list[str] = []
+    start = 0
+    for end in sentence_end_positions(text):
+        part = text[start:end].strip()
+        if part:
+            parts.append(part)
+        start = end
+    tail = text[start:].strip()
+    if tail:
+        parts.append(tail)
     return parts
 
 

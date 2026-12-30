@@ -117,8 +117,6 @@ def test_duration_seconds():
 
 
 def test_resample_time_keeps_pitch_and_scales_length():
-    if not ffmpeg_available():
-        pytest.skip("ffmpeg not on PATH")
     sig = _sine(440, 48000, 1.0)
     fast = resample_time(sig, 1.5)
     assert len(fast) == pytest.approx(48000 / 1.5, rel=0.05)
@@ -146,6 +144,30 @@ def test_resample_rate_low_passes_before_downsampling():
     assert _dominant_freq(out2, 8000) == pytest.approx(1000, abs=20)
     # Same rate is the native path: byte-exact.
     assert np.array_equal(resample_rate(tone, 48000, 48000), tone)
+
+
+def test_resample_time_wsola_preserves_a_220hz_fundamental():
+    sig = _sine(220, 48000, 0.8)
+    fast = resample_time(sig, 1.5)
+    assert len(fast) == pytest.approx(0.8 * 48000 / 1.5, rel=0.05)
+    assert _dominant_freq(fast, 48000) == pytest.approx(220, rel=0.05)
+
+
+def test_crossfade_seam_is_byte_exact_at_zero_and_smooth_at_positive():
+    from app.audio import crossfade_seam
+
+    head = np.full(1000, 0.5, dtype=np.float32)
+    tail = np.full(1000, -0.5, dtype=np.float32)
+    joined = crossfade_seam(head, tail, 0)
+    assert np.array_equal(joined, np.concatenate([head, tail]))
+    blended = crossfade_seam(head, tail, 240)
+    # The blend consumes the overlap: 1000 + 1000 - 240 samples.
+    assert blended.size == 1760
+    seam = blended[760:1000]
+    # A raised-cosine blend has no sample-to-sample jump bigger than the step.
+    assert np.abs(np.diff(seam)).max() <= 1.0
+    # The middle of the blend sits between the two levels, not on either.
+    assert blended[880] == pytest.approx(0.0, abs=0.05)
 
 
 def test_ffmpeg_stream_encoder_keeps_one_encoder_alive():

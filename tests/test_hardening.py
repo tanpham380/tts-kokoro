@@ -37,6 +37,7 @@ def make_engine(tmp_path, *, device="cpu", **overrides):
         warmup=False,
         synthesis_timeout=0.0,
         max_text_chars=0,
+        babble_guard=False,
         device=device,
         registry_path=str(tmp_path / "voices.json"),
         train_data_dir=str(tmp_path / "train"),
@@ -66,6 +67,7 @@ def make_client(tmp_path, **settings_overrides):
         warmup=False,
         synthesis_timeout=0.0,
         max_text_chars=0,
+        babble_guard=False,
         registry_path=str(tmp_path / "voices.json"),
         train_data_dir=str(tmp_path / "train"),
         trained_voices_dir=str(tmp_path / "voices"),
@@ -130,6 +132,31 @@ def test_microbatch_off_when_disabled(tmp_path):
     engine.synthesize("Xin chào.", voice="Hải Đăng")
     assert decoder.batches == []
     assert len(decoder.calls) == 1
+
+
+def test_microbatch_resolves_all_futures_over_max_group(tmp_path):
+    """MAX_GROUP + 5 requests in one group decode in slices; none hangs."""
+    from app.microbatch import MAX_GROUP
+
+    engine, decoder = make_engine(tmp_path, device="cuda", microbatch=True)
+    engine._device = "cuda"
+    engine._microbatch = MicroBatcher(window_seconds=0.5)
+    engine.settings = engine.settings.merge(max_concurrency=64)
+    total = MAX_GROUP + 5
+    results: dict[int, np.ndarray] = {}
+
+    def synth(index: int) -> None:
+        results[index] = engine.synthesize(f"Câu số {index}.", voice="Hải Đăng")
+
+    threads = [threading.Thread(target=synth, args=(index,)) for index in range(total)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+    assert len(results) == total
+    assert sum(len(batch[0]) for batch in decoder.batches) == total
+    # 37 requests in one window decode as two slices: 32 + 5.
+    assert [len(batch[0]) for batch in decoder.batches] == [MAX_GROUP, 5]
 
 
 def test_microbatch_resolves_every_request_over_the_group_cap(tmp_path):

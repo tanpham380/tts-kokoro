@@ -16,7 +16,6 @@ import asyncio
 import contextlib
 import json
 import logging
-import re
 import time
 import uuid
 from collections.abc import AsyncIterator
@@ -39,6 +38,7 @@ from ..audio import (
     to_pcm16le,
     wav_streaming_header,
 )
+from ..backends.vieneu import clause_end, sentence_end_positions
 from ..cache import CacheKey
 from ..config import (
     DEFAULT_TEMPERATURE,
@@ -62,7 +62,10 @@ _WS_LOSSY_FORMATS = ("mp3", "aac", "opus")
 #: A boundary-less WebSocket buffer is flushed once it grows past this.
 _WS_MAX_BUFFER_CHARS = 400
 
-_WS_SENTENCE_END = re.compile(r"(?<=[.!?…])\s+|(?<=[.!?…])$|\n+")
+#: A turn's first clause leaves early once the buffer holds at least this
+#: many words (or characters) and hits a clause boundary.
+_WS_FIRST_CLAUSE_WORDS = 6
+_WS_FIRST_CLAUSE_CHARS = 30
 
 
 def build_router(ctx: RouterContext) -> APIRouter:
@@ -244,6 +247,7 @@ async def _sse_response(
             speed=speed,
             reference_audio=reference,
             temperature=temperature,
+            priority=0,
             streaming=True,
         )
     )
@@ -331,6 +335,7 @@ async def _binary_stream_response(
             speed=speed,
             reference_audio=reference,
             temperature=temperature,
+            priority=0,
             streaming=True,
         )
     )
@@ -417,6 +422,8 @@ class _WsSession:
         self.voice_id: str | None = None
         self.speed = 1.0
         self.fmt = "pcm"
+        #: Chunks emitted in the current turn; resets on response.done/cancel.
+        self._turn_chunks_emitted = 0
         #: Output sample rate: native 48 kHz unless the client negotiates a
         #: telephony band (16/8 kHz) through ``session.update``.
         self.sample_rate = engine.sample_rate
@@ -583,16 +590,28 @@ class _WsSession:
         if not text:
             return
         self.buffer += text
-        while True:
-            match = None
-            for candidate in _WS_SENTENCE_END.finditer(self.buffer):
-                match = candidate
-            if match is None:
-                break
-            head = self.buffer[: match.end()].strip()
-            self.buffer = self.buffer[match.end() :].strip()
+        ends = sentence_end_positions(self.buffer)
+        while ends:
+            head = self.buffer[: ends[0]].strip()
+            self.buffer = self.buffer[ends[0] :].strip()
             if head:
                 self.textq.put_nowait(head)
+                self._turn_chunks_emitted += 1
+            ends = sentence_end_positions(self.buffer)
+        if self._turn_chunks_emitted == 0:
+            # First clause of the turn: flush it as soon as it has enough
+            # words and hits a clause boundary, so TTFA stays under ~400 ms
+            # while the rest of the sentence waits for its terminator.
+            clause = clause_end(self.buffer)
+            if clause is not None and (
+                len(self.buffer.split()) >= _WS_FIRST_CLAUSE_WORDS
+                or len(self.buffer) >= _WS_FIRST_CLAUSE_CHARS
+            ):
+                head = self.buffer[:clause].strip()
+                self.buffer = self.buffer[clause:].strip()
+                if head:
+                    self.textq.put_nowait(head)
+                    self._turn_chunks_emitted += 1
         if len(self.buffer) > _WS_MAX_BUFFER_CHARS:
             self._flush()
 
@@ -610,6 +629,7 @@ class _WsSession:
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await job
             await self.outq.put({"type": "response.done", "status": "cancelled"})
+        self._turn_chunks_emitted = 0
         while not self.textq.empty():
             try:
                 self.textq.get_nowait()
@@ -657,6 +677,7 @@ class _WsSession:
                     voice=self.voice_id,
                     speed=self.speed,
                     temperature=self.temperature,
+                    priority=0,
                     streaming=True,
                 )
             )
@@ -680,6 +701,7 @@ class _WsSession:
                     "response_id": response_id,
                 }
             )
+            self._turn_chunks_emitted = 0
         except asyncio.CancelledError:
             raise
         except Exception as exc:

@@ -284,6 +284,14 @@ class Settings:
     wer_script: str = WER_SCRIPT
     #: GPUStack route name; accepted as a model alias and listed by /v1/models.
     route_name: str | None = None
+    #: Raised-cosine seam blend in milliseconds; 0 keeps the byte-exact
+    #: native concatenation (the native output contract).
+    seam_smooth_ms: int = 0
+    #: Post-decode babble/silence guard: retry once at a lower temperature
+    #: when a decode runs away or comes back near-silent.
+    babble_guard: bool = True
+    #: Seconds a bulk waiter waits before the priority gate promotes it.
+    bulk_aging_seconds: float = 2.0
 
     @property
     def precision(self) -> str:
@@ -332,6 +340,7 @@ class Settings:
                 "SHUTDOWN_DRAIN_SECONDS", tuned["shutdown_drain_seconds"]
             )
             or 0.0,
+            seam_smooth_ms=_maybe_int("SEAM_SMOOTH_MS", 0) or 0,
         )
 
     def merge(self, **overrides: Any) -> Settings:

@@ -42,7 +42,7 @@ from typing import Any
 import numpy as np
 
 from .adaptive import AdaptiveController
-from .audio import concat
+from .audio import concat, crossfade_seam
 from .backends.vieneu import (
     SAMPLE_RATE,
     VieNeuDecoder,
@@ -118,7 +118,21 @@ class _Counters:
     audio_seconds: float = 0.0
     synth_seconds: float = 0.0
     dropped_words: int = 0
+    babble_retries: int = 0
     lock: threading.Lock = field(default_factory=threading.Lock)
+
+
+@dataclass
+class _Waiter:
+    """One job waiting for a decode slot in the two-tier gate.
+
+    ``priority`` 0 is interactive (WS/SSE streaming), 1 is bulk (offline
+    HTTP). ``born`` is the enqueue time the aging rule reads.
+    """
+
+    priority: int
+    seq: int
+    born: float
 
 
 class _CircuitBreaker:
@@ -306,6 +320,9 @@ class TTSEngine:
         self._gate = threading.Condition(threading.Lock())
         self._active = 0
         self._queued = 0
+        self._waiters: list[_Waiter] = []
+        self._waiter_seq = 0
+        self._interactive_grants = 0
         self._counters = _Counters()
         self._cache = AudioCache(
             max_entries=settings.cache_max_entries,
@@ -572,20 +589,28 @@ class TTSEngine:
         speed: float | None = None,
         reference_audio: str | None = None,
         temperature: float | None = None,
+        priority: int = 1,
     ) -> np.ndarray:
         """Synthesize ``text`` into one float32 mono array at 48 kHz."""
-        return concat(
-            list(
-                self.stream(
-                    text,
-                    voice=voice,
-                    speed=speed,
-                    reference_audio=reference_audio,
-                    temperature=temperature,
-                    streaming=False,
-                )
+        chunks = list(
+            self.stream(
+                text,
+                voice=voice,
+                speed=speed,
+                reference_audio=reference_audio,
+                temperature=temperature,
+                priority=priority,
+                streaming=False,
             )
         )
+        if self.settings.seam_smooth_ms > 0:
+            # Opt-in seam blend: the native contract keeps 0 ms byte-exact.
+            fade = round(self.settings.seam_smooth_ms / 1000.0 * self.sample_rate)
+            joined = chunks[0]
+            for chunk in chunks[1:]:
+                joined = crossfade_seam(joined, chunk, fade)
+            return joined
+        return concat(chunks)
 
     def stream(
         self,
@@ -595,6 +620,7 @@ class TTSEngine:
         speed: float | None = None,
         reference_audio: str | None = None,
         temperature: float | None = None,
+        priority: int = 1,
         streaming: bool = False,
     ) -> Iterator[np.ndarray]:
         """Yield the model's audio chunk by chunk, joined as they come.
@@ -613,7 +639,7 @@ class TTSEngine:
         pace = min(max(pace, SPEED_MIN), SPEED_MAX)
         temp = float(temperature if temperature is not None else DEFAULT_TEMPERATURE)
 
-        queued = self._acquire()
+        queued = self._acquire(priority)
         started = time.perf_counter()
         produced = 0
         failed = True
@@ -797,6 +823,38 @@ class TTSEngine:
         similar length share one ``decode_batch`` call. CPU/ONNX decodes
         directly.
         """
+        audio = self._decode_once(
+            decoder, part, voice, speed, reference_audio, temperature
+        )
+        if self.settings.babble_guard and self._babble_fires(part, audio, speed):
+            # The AR backbone sometimes runs away or truncates to silence on
+            # tricky text. Retry once at a lower, more deterministic
+            # temperature and keep the better of the two attempts.
+            lowered = max(0.4, temperature - 0.25)
+            retry = self._decode_once(
+                decoder, part, voice, speed, reference_audio, lowered
+            )
+            with self._counters.lock:
+                self._counters.babble_retries += 1
+            logger.warning(
+                "babble guard fired on %r: retrying at temperature %.2f",
+                part[:40],
+                lowered,
+            )
+            if not self._babble_fires(part, retry, speed):
+                audio = retry
+        return audio
+
+    def _decode_once(
+        self,
+        decoder: Decoder,
+        part: str,
+        voice: str,
+        speed: float,
+        reference_audio: str | None,
+        temperature: float,
+    ) -> np.ndarray:
+        """One decode attempt with the transient-failure retry loop."""
         if self.settings.microbatch and (self._device or "").startswith("cuda"):
             return self._microbatch.submit(
                 decoder, part, voice, speed, reference_audio, temperature
@@ -815,6 +873,21 @@ class TTSEngine:
                     exc_info=True,
                 )
         raise AssertionError("unreachable")
+
+    def _babble_fires(self, text: str, audio: np.ndarray, speed: float) -> bool:
+        """True when the decoded audio is runaway, truncated or near-silent.
+
+        Vietnamese runs ~3-5 syllables per second; the bounds are wide on
+        purpose so only real anomalies trip the guard.
+        """
+        words = len(text.split())
+        if words < 2 or audio.size == 0:
+            return False
+        duration = audio.size / float(self.sample_rate)
+        min_dur = max(0.18, words * 0.06) / speed
+        max_dur = max(3.5, words * 0.95) / speed
+        rms = float(np.sqrt(np.mean(audio * audio)))
+        return duration > max_dur or duration < min_dur or rms < 1e-4
 
     def _decode_stream_one(
         self,
@@ -877,8 +950,18 @@ class TTSEngine:
 
     # -- scheduler gate ------------------------------------------------------
 
-    def _acquire(self) -> int:
-        """Take a decode slot; return the queue depth this job waited behind."""
+    def _acquire(self, priority: int = 1) -> int:
+        """Take a decode slot; return the queue depth this job waited behind.
+
+        Two tiers: interactive (0, WS/SSE streaming) waiters jump ahead of
+        bulk (1, offline HTTP) waiters. A bulk waiter older than
+        ``bulk_aging_seconds``, or any bulk waiter after four consecutive
+        interactive grants, is promoted to tier 0 so bulk traffic can never
+        starve. The single ``MAX_QUEUE`` admission cap and the 503 shedding
+        are unchanged. The returned depth is the waiters that existed before
+        this job enqueued: 0 when a slot was free, which is what lets the
+        adaptive controller grow on idle traffic.
+        """
         hint = self._retry_hint()
         cap = self.runtime.max_queue
         concurrency = self.settings.max_concurrency
@@ -892,24 +975,55 @@ class TTSEngine:
                     code="server_busy",
                     retry_after=hint,
                 )
-            if self._active < concurrency:
+            queued_before = len(self._waiters)
+            if self._active < concurrency and not self._waiters:
                 self._active += 1
-                # The queue depth this job waited behind: pure waiting jobs,
-                # never the job itself. The adaptive controller grows the
-                # chunk target on queued == 0, so counting the running job
-                # here would make the grow branch dead code.
-                return self._queued
+                return queued_before
+            waiter = _Waiter(priority, self._waiter_seq, wait_started)
+            self._waiter_seq += 1
+            self._waiters.append(waiter)
+            # Keep the queue ordered by (tier, arrival): interactive waiters
+            # head the list ahead of bulk waiters that arrived earlier.
+            self._waiters.sort(key=lambda w: (w.priority, w.seq))
             self._queued += 1
             try:
-                while self._active >= concurrency:
-                    self._gate.wait()
-                self._active += 1
-                self._queued -= 1
-                self._queue_wait.append(time.perf_counter() - wait_started)
+                while True:
+                    self._promote_aged()
+                    if (
+                        self._active < concurrency
+                        and self._waiters
+                        and self._waiters[0] is waiter
+                    ):
+                        self._waiters.pop(0)
+                        self._active += 1
+                        self._queued -= 1
+                        self._queue_wait.append(time.perf_counter() - wait_started)
+                        if waiter.priority == 0:
+                            self._interactive_grants += 1
+                        else:
+                            self._interactive_grants = 0
+                        break
+                    self._gate.wait(0.05)
             except BaseException:
                 self._queued -= 1
+                if waiter in self._waiters:
+                    self._waiters.remove(waiter)
                 raise
-            return self._queued
+            return queued_before
+
+    def _promote_aged(self) -> None:
+        """Promote starved bulk waiters to tier 0 (caller holds the gate)."""
+        aging = self.settings.bulk_aging_seconds
+        now = time.monotonic()
+        promoted = False
+        for waiter in self._waiters:
+            if waiter.priority == 1 and (
+                now - waiter.born > aging or self._interactive_grants >= 4
+            ):
+                waiter.priority = 0
+                promoted = True
+        if promoted:
+            self._waiters.sort(key=lambda w: (w.priority, w.seq))
 
     def _gate_counts(self) -> tuple[int, int]:
         """(running jobs, waiting jobs) right now, read under the gate lock."""
@@ -919,7 +1033,9 @@ class TTSEngine:
     def _release(self, samples: int, seconds: float, *, failed: bool) -> None:
         with self._gate:
             self._active -= 1
-            self._gate.notify()
+            # notify_all: the two-tier gate re-picks the head waiter, which
+            # may be a different one than the last waker.
+            self._gate.notify_all()
         counters = self._counters
         with counters.lock:
             counters.requests += 1
@@ -947,6 +1063,12 @@ class TTSEngine:
 
     # -- introspection -------------------------------------------------------
 
+    def _speaker_cache_stats(self) -> dict[str, int]:
+        speakers = getattr(self._decoder, "speakers", None)
+        if speakers is None:
+            return {"entries": 0, "hits": 0, "misses": 0, "evictions": 0}
+        return speakers.stats()
+
     def info(self) -> dict[str, Any]:
         return {
             "engine": "vieneu-v3-turbo",
@@ -966,6 +1088,8 @@ class TTSEngine:
             "max_concurrency": self.settings.max_concurrency,
             "max_queue": self.runtime.max_queue,
             "adaptive": self._adaptive.snapshot(),
+            "speaker_cache": self._speaker_cache_stats(),
+            "babble_retries": self._counters.babble_retries,
             "load_error": self._load_error,
             "load_seconds": self._load_seconds,
             "warmup_seconds": self._warmup_seconds,
@@ -1000,6 +1124,7 @@ class TTSEngine:
             "cache_evictions": cache.evictions,
             "cache_entries": cache.entries,
             "cache_bytes": cache.bytes,
+            "babble_retries_total": self._counters.babble_retries,
             "loaded": self.is_loaded,
             "loading": self._is_loading,
             "warm": self.is_warm,
