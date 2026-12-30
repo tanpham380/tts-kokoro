@@ -75,19 +75,8 @@
       <button type="submit">Gửi huấn luyện</button>
     </form>
     <p class="mut" id="train-status"></p>
-    <h2 style="margin-top:14px">Cấu hình</h2>
-    <form id="config-form">
-      <div class="row">
-        <div><label>chunk_target_phonemes</label><input name="chunk_target_phonemes" type="number"></div>
-        <div><label>max_inflight_requests</label><input name="max_inflight_requests" type="number"></div>
-      </div>
-      <div class="row">
-        <div><label>speed_max</label><input name="speed_max" type="number" step="0.05"></div>
-        <div><label>train_wer_max</label><input name="train_wer_max" type="number" step="0.01"></div>
-      </div>
-      <button type="submit">Lưu cấu hình</button>
-    </form>
-    <p class="mut" id="config-status"></p>
+    <h2 style="margin-top:14px">Cấu hình (thông báo, chỉ đọc)</h2>
+    <pre id="config-status">đang tải…</pre>
     <h2 style="margin-top:14px">Nhật ký hoạt động</h2>
     <pre id="activity"></pre>
   </section>

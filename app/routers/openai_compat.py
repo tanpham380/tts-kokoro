@@ -1,9 +1,13 @@
 """The OpenAI-compatible router: speech, WebSocket streaming, model list.
 
 These are the routes an OpenAI SDK client or the GPUStack Generic Proxy
-hits. Everything here is byte-compatible with the pre-split server: same
-request fields, same SSE events, same WebSocket protocol, same error
-envelope.
+hits. The HTTP surface carries only OpenAI-standard fields (plus the two
+documented server extensions ``stream``/``stream_format`` and
+``reference_audio``). The WebSocket follows the Realtime-style protocol:
+the server announces its configuration with ``session.created``, the client
+negotiates per-session parameters with ``session.update``, and the server
+confirms the effective configuration with ``session.updated`` — config is
+exchanged automatically, never patched by hand.
 """
 
 from __future__ import annotations
@@ -14,6 +18,7 @@ import json
 import logging
 import re
 import time
+import uuid
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -28,12 +33,22 @@ from ..audio import (
     base64_chunk,
     encode,
     encode_stream_chunk,
+    resample_rate,
     stream_prefix,
     streaming_mime,
     to_pcm16le,
     wav_streaming_header,
 )
 from ..cache import CacheKey
+from ..config import (
+    DEFAULT_TEMPERATURE,
+    RESPONSE_FORMATS,
+    SAMPLE_RATES,
+    SPEED_MAX,
+    SPEED_MIN,
+    TEMPERATURE_MAX,
+    TEMPERATURE_MIN,
+)
 from ..engine import TTSEngine
 from ..schemas import APIError, SpeechRequest
 from ..security import check_reference, ref_fingerprint
@@ -53,6 +68,8 @@ _WS_SENTENCE_END = re.compile(r"(?<=[.!?…])\s+|(?<=[.!?…])$|\n+")
 def build_router(ctx: RouterContext) -> APIRouter:
     router = APIRouter()
     settings, runtime, engine = ctx.settings, ctx.runtime, ctx.engine
+    #: Live WebSocket sessions, capped by ``MAX_WS_SESSIONS``.
+    ws_active = 0
 
     @router.get("/v1/models")
     async def models() -> dict[str, Any]:
@@ -85,7 +102,6 @@ def build_router(ctx: RouterContext) -> APIRouter:
                     "object": "model",
                     "created": created,
                     "owned_by": "local",
-                    "language": "vi",
                     "sample_rate": engine.sample_rate,
                     "voices": len(engine.registry.entries()),
                 }
@@ -98,10 +114,15 @@ def build_router(ctx: RouterContext) -> APIRouter:
         check_model(request.model, settings)
         request.check_limits(settings)
         entry = engine.resolve_voice(request.voice)
-        speed = pace(request.speed, runtime)
+        speed = pace(request.speed)
         fmt = request.response_format
         reference = request.reference_audio
-        language = request.language or "vi"
+        out_rate = request.sample_rate or engine.sample_rate
+        temp = (
+            request.temperature
+            if request.temperature is not None
+            else DEFAULT_TEMPERATURE
+        )
         check_reference(reference, ctx.data_root)
 
         if not request.stream:
@@ -110,11 +131,11 @@ def build_router(ctx: RouterContext) -> APIRouter:
                 voice=entry.id,
                 speed=speed,
                 fmt=fmt,
-                sample_rate=engine.sample_rate,
+                sample_rate=out_rate,
+                temperature=temp,
                 ref_fingerprint=await run_in_threadpool(
                     ref_fingerprint, reference, entry.id
                 ),
-                language=language,
             )
             cached = engine.cache_get(key)
             if cached is not None:
@@ -123,7 +144,7 @@ def build_router(ctx: RouterContext) -> APIRouter:
                     media_type=FORMAT_MIMES[fmt],
                     headers={
                         "X-Cache": "HIT",
-                        "X-Sample-Rate": str(engine.sample_rate),
+                        "X-Sample-Rate": str(out_rate),
                     },
                 )
             started = time.perf_counter()
@@ -132,8 +153,8 @@ def build_router(ctx: RouterContext) -> APIRouter:
                 request.input,
                 voice=entry.id,
                 speed=speed,
-                language=language,
                 reference_audio=reference,
+                temperature=request.temperature,
             )
             synth_seconds = time.perf_counter() - started
             audio_seconds = len(audio) / engine.sample_rate
@@ -149,25 +170,30 @@ def build_router(ctx: RouterContext) -> APIRouter:
                     "state": "done",
                 },
             )
-            data = await run_in_threadpool(encode, audio, fmt, engine.sample_rate)
+            audio = resample_rate(audio, engine.sample_rate, out_rate)
+            data = await run_in_threadpool(encode, audio, fmt, out_rate)
             engine.cache_put(key, data)
             return Response(
                 data,
                 media_type=FORMAT_MIMES[fmt],
-                headers={"X-Cache": "MISS", "X-Sample-Rate": str(engine.sample_rate)},
+                headers={"X-Cache": "MISS", "X-Sample-Rate": str(out_rate)},
             )
 
         stream_format = request.stream_format or "audio"
         if stream_format == "sse":
             return await _sse_response(
-                ctx, request, entry.id, speed, language, reference
+                ctx, request, entry.id, speed, reference, out_rate, temp
             )
         return await _binary_stream_response(
-            ctx, request, entry.id, speed, language, reference, fmt
+            ctx, request, entry.id, speed, reference, fmt, out_rate, temp
         )
 
     @router.websocket("/v1/audio/speech/ws")
+    @router.websocket("/v1/realtime")
     async def speech_ws(ws: WebSocket) -> None:
+        # Two paths, one session: /v1/realtime is the OpenAI Realtime standard
+        # path (GPUStack Generic Proxy forwards it verbatim under
+        # /model/proxy/<route>/), /v1/audio/speech/ws is the historical alias.
         key = (ws.query_params.get("api_key") or "").strip()
         if not key:
             header = ws.headers.get("authorization") or ""
@@ -180,8 +206,23 @@ def build_router(ctx: RouterContext) -> APIRouter:
             await ws.close(code=1008)
             return
         await ws.accept()
-        session = _WsSession(ws, settings, runtime, engine)
-        await session.run()
+        nonlocal ws_active
+        if ws_active >= settings.max_ws_sessions:
+            await ws.send_json(
+                {
+                    "type": "error",
+                    "message": "too many sessions",
+                    "code": "too_many_sessions",
+                }
+            )
+            await ws.close(code=1013)
+            return
+        ws_active += 1
+        try:
+            session = _WsSession(ws, settings, runtime, engine)
+            await session.run()
+        finally:
+            ws_active -= 1
 
     return router
 
@@ -191,8 +232,9 @@ async def _sse_response(
     request: SpeechRequest,
     voice_id: str,
     speed: float,
-    language: str,
     reference: str | None,
+    out_rate: int,
+    temperature: float = DEFAULT_TEMPERATURE,
 ) -> StreamingResponse:
     engine = ctx.engine
     iterator = iterate_in_threadpool(
@@ -200,8 +242,8 @@ async def _sse_response(
             request.input,
             voice=voice_id,
             speed=speed,
-            language=language,
             reference_audio=reference,
+            temperature=temperature,
             streaming=True,
         )
     )
@@ -215,17 +257,21 @@ async def _sse_response(
         extra={"voice": voice_id, "ttfa_ms": ttfa_ms, "state": "first_chunk"},
     )
 
+    def sse_payload(chunk: Any) -> bytes:
+        # Resampling and base64 run in the threadpool, never on the loop.
+        return _sse_delta(resample_rate(chunk, engine.sample_rate, out_rate))
+
     async def events() -> AsyncIterator[bytes]:
         if first is not None:
-            yield _sse_delta(first)
+            yield await run_in_threadpool(sse_payload, first)
         async for item in _keepalive(iterator, ctx.settings.keepalive_seconds):
             if isinstance(item, bytes):
                 yield item  # a keepalive comment, passed through raw
             else:
-                yield _sse_delta(item)
+                yield await run_in_threadpool(sse_payload, item)
         yield (
-            "event: speech.audio.done\n"
-            f'data: {{"type": "speech.audio.done", "sample_rate": {engine.sample_rate}}}\n\n'
+            "event: response.output_audio.done\n"
+            f'data: {{"type": "response.output_audio.done", "sample_rate": {out_rate}}}\n\n'
         ).encode()
         yield b"data: [DONE]\n\n"
 
@@ -235,7 +281,7 @@ async def _sse_response(
         headers={
             "X-Accel-Buffering": "no",
             "Cache-Control": "no-cache",
-            "X-Sample-Rate": str(engine.sample_rate),
+            "X-Sample-Rate": str(out_rate),
         },
     )
 
@@ -268,9 +314,10 @@ async def _binary_stream_response(
     request: SpeechRequest,
     voice_id: str,
     speed: float,
-    language: str,
     reference: str | None,
     fmt: str,
+    out_rate: int,
+    temperature: float = DEFAULT_TEMPERATURE,
 ) -> StreamingResponse:
     engine = ctx.engine
     # HTTP streaming cannot re-encode per chunk: the encoder would reset
@@ -282,8 +329,8 @@ async def _binary_stream_response(
             request.input,
             voice=voice_id,
             speed=speed,
-            language=language,
             reference_audio=reference,
+            temperature=temperature,
             streaming=True,
         )
     )
@@ -298,18 +345,27 @@ async def _binary_stream_response(
         },
     )
 
+    def stream_payload(chunk: Any) -> bytes:
+        # Resampling and container framing run in the threadpool, never on
+        # the loop.
+        return encode_stream_chunk(
+            resample_rate(chunk, engine.sample_rate, out_rate),
+            stream_fmt,
+            out_rate,
+        )
+
     async def chunks() -> AsyncIterator[bytes]:
         if stream_fmt == "wav":
-            yield stream_prefix("wav", engine.sample_rate)
+            yield stream_prefix("wav", out_rate)
         if first is not None:
-            yield encode_stream_chunk(first, stream_fmt, engine.sample_rate)
+            yield await run_in_threadpool(stream_payload, first)
         async for chunk in iterator:
-            yield encode_stream_chunk(chunk, stream_fmt, engine.sample_rate)
+            yield await run_in_threadpool(stream_payload, chunk)
 
     return StreamingResponse(
         chunks(),
         media_type=streaming_mime(stream_fmt),
-        headers={"X-Sample-Rate": str(engine.sample_rate)},
+        headers={"X-Sample-Rate": str(out_rate)},
     )
 
 
@@ -322,21 +378,29 @@ async def _first_chunk(iterator: Any) -> np.ndarray | None:
 
 def _sse_delta(chunk: np.ndarray) -> bytes:
     payload = json.dumps(
-        {"type": "speech.audio.delta", "audio": base64_chunk(to_pcm16le(chunk))}
+        {
+            "type": "response.output_audio.delta",
+            "audio": base64_chunk(to_pcm16le(chunk)),
+        }
     )
-    return f"event: speech.audio.delta\ndata: {payload}\n\n".encode()
+    return f"event: response.output_audio.delta\ndata: {payload}\n\n".encode()
 
 
 class _WsSession:
-    """One WebSocket connection: clause accumulator, one job at a time.
+    """One WebSocket session: Realtime-style config exchange, one job at a time.
 
-    Client messages: ``start``, ``append``, ``flush``, ``cancel`` (barge-in),
-    ``end``. Server messages: ``ready``, ``speech.audio.delta``,
-    ``speech.audio.done``, ``error``, ``closed``. Appended text waits in a
-    buffer until a sentence terminator appears; then the text up to that
-    terminator leaves as one engine request. ``flush`` pushes the buffer out
+    On connect the server announces its full configuration with
+    ``session.created``. The client negotiates per-session parameters with
+    ``session.update`` and the server confirms the effective configuration
+    with ``session.updated`` — the automatic config exchange that replaced
+    the manual ``PATCH /v1/config``.
+
+    Text arrives as ``input_text.append`` and waits in a buffer until a
+    sentence terminator appears; then the text up to that terminator leaves
+    as one engine request. ``response.create`` pushes the buffer out
     immediately, and a buffer without any terminator is flushed once it grows
-    past 400 characters. One active job per session keeps audio ordered.
+    past 400 characters. ``response.cancel`` is an instant barge-in. One
+    active job per session keeps audio ordered.
     """
 
     def __init__(
@@ -353,6 +417,11 @@ class _WsSession:
         self.voice_id: str | None = None
         self.speed = 1.0
         self.fmt = "pcm"
+        #: Output sample rate: native 48 kHz unless the client negotiates a
+        #: telephony band (16/8 kHz) through ``session.update``.
+        self.sample_rate = engine.sample_rate
+        #: Backbone sampling temperature, negotiable per session.
+        self.temperature = DEFAULT_TEMPERATURE
         self.encoder: Any = None
         self.buffer = ""
         self.textq: asyncio.Queue[str] = asyncio.Queue()
@@ -363,6 +432,7 @@ class _WsSession:
         self._header_sent = False
 
     async def run(self) -> None:
+        await self._announce()
         sender = asyncio.create_task(self._sender())
         worker = asyncio.create_task(self._worker())
         try:
@@ -391,35 +461,123 @@ class _WsSession:
             with contextlib.suppress(Exception):  # pragma: no cover - already gone
                 await self.ws.close()
 
+    async def _announce(self) -> None:
+        """Send ``session.created``: the server's full configuration.
+
+        This is the first half of the automatic config exchange: the client
+        learns the sample rate, formats, speed bounds, default voice and the
+        live adaptive state before it sends anything.
+        """
+        await self.outq.put(
+            {
+                "type": "session.created",
+                "session": {
+                    "sample_rate": self.engine.sample_rate,
+                    "sample_rates": list(SAMPLE_RATES),
+                    "response_formats": list(RESPONSE_FORMATS),
+                    "speed_range": [SPEED_MIN, SPEED_MAX],
+                    "temperature_range": [TEMPERATURE_MIN, TEMPERATURE_MAX],
+                    "voice": self.runtime.default_voice,
+                    "speed": 1.0,
+                    "temperature": DEFAULT_TEMPERATURE,
+                    "response_format": "pcm",
+                    "max_text_chars": self.settings.max_text_chars,
+                    "voices": len(self.engine.registry.entries()),
+                    "adaptive": self.engine.adaptive_snapshot(),
+                },
+            }
+        )
+
     async def _handle(self, payload: dict[str, Any]) -> None:
         kind = payload.get("type")
-        if kind == "start":
-            await self._start(payload)
-        elif kind == "append":
+        if kind == "session.update":
+            await self._session_update(payload.get("session") or {})
+        elif kind == "input_text.append":
             self._append(str(payload.get("text") or ""))
-        elif kind == "flush":
+        elif kind == "response.create":
             self._flush()
-        elif kind == "cancel":
+        elif kind == "response.cancel":
             await self._cancel()
         elif kind == "end":
             self.ending = True
         else:
             await self._send_error(f"unknown message type {kind!r}", "invalid_message")
 
-    async def _start(self, payload: dict[str, Any]) -> None:
-        try:
-            entry = self.engine.resolve_voice(payload.get("voice"))
-        except APIError as exc:
-            await self._send_error(exc.message, exc.code or "invalid_voice")
-            return
-        self.voice_id = entry.id
-        self.speed = pace(float(payload.get("speed") or 1.0), self.runtime)
-        self.fmt = str(payload.get("response_format") or "pcm").lower()
-        if self.fmt in _WS_LOSSY_FORMATS:
+    async def _session_update(self, session: dict[str, Any]) -> None:
+        """Apply the client's session parameters; confirm with ``session.updated``."""
+        voice = session.get("voice")
+        if voice is not None:
+            try:
+                entry = self.engine.resolve_voice(voice)
+            except APIError as exc:
+                await self._send_error(exc.message, exc.code or "invalid_voice")
+                return
+            self.voice_id = entry.id
+        speed = session.get("speed")
+        if speed is not None:
+            try:
+                self.speed = pace(float(speed))
+            except (TypeError, ValueError):
+                await self._send_error("speed must be a number", "invalid_session")
+                return
+        fmt = session.get("response_format")
+        if fmt is not None:
+            fmt = str(fmt).lower()
+            if fmt not in RESPONSE_FORMATS:
+                await self._send_error(
+                    f"response_format must be one of {', '.join(RESPONSE_FORMATS)}",
+                    "invalid_session",
+                )
+                return
+            if fmt != self.fmt:
+                await self._close_encoder()
+                self.fmt = fmt
+        rate = session.get("sample_rate")
+        if rate is not None:
+            try:
+                rate = int(rate)
+            except (TypeError, ValueError):
+                rate = 0
+            if rate not in SAMPLE_RATES:
+                await self._send_error(
+                    f"sample_rate must be one of {', '.join(map(str, SAMPLE_RATES))}",
+                    "invalid_session",
+                )
+                return
+            if rate != self.sample_rate:
+                # The encoder and the wav sentinel carry the rate: drop both.
+                await self._close_encoder()
+                self.sample_rate = rate
+                self._header_sent = False
+        temp = session.get("temperature")
+        if temp is not None:
+            try:
+                temp = float(temp)
+            except (TypeError, ValueError):
+                temp = 0.0
+            if not (TEMPERATURE_MIN <= temp <= TEMPERATURE_MAX):
+                await self._send_error(
+                    f"temperature must be between {TEMPERATURE_MIN} and {TEMPERATURE_MAX}",
+                    "invalid_session",
+                )
+                return
+            self.temperature = temp
+        if self.fmt in _WS_LOSSY_FORMATS and self.encoder is None:
             from ..audio import FfmpegStreamEncoder
 
-            self.encoder = FfmpegStreamEncoder(self.fmt, self.engine.sample_rate)
-        await self.outq.put({"type": "ready", "voice": entry.id, "format": self.fmt})
+            self.encoder = FfmpegStreamEncoder(self.fmt, self.sample_rate)
+        await self.outq.put(
+            {
+                "type": "session.updated",
+                "session": {
+                    "voice": self.voice_id or self.runtime.default_voice,
+                    "speed": self.speed,
+                    "response_format": self.fmt,
+                    "sample_rate": self.sample_rate,
+                    "temperature": self.temperature,
+                },
+            }
+        )
 
     def _append(self, text: str) -> None:
         if not text:
@@ -451,6 +609,7 @@ class _WsSession:
             job.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await job
+            await self.outq.put({"type": "response.done", "status": "cancelled"})
         while not self.textq.empty():
             try:
                 self.textq.get_nowait()
@@ -471,41 +630,68 @@ class _WsSession:
                 await self.job
             self.job = None
 
+    def _chunk_payload(self, chunk: Any) -> str:
+        """One chunk as base64 delta audio: resample, PCM16LE, frame.
+
+        Runs in the threadpool (see :meth:`_run_text`); the wav sentinel
+        header is emitted once, on the first non-pcm chunk.
+        """
+        chunk = resample_rate(chunk, self.engine.sample_rate, self.sample_rate)
+        pcm = to_pcm16le(chunk)
+        if self.encoder is not None:
+            data = self.encoder.write(pcm)
+        elif self.fmt != "pcm" and not self._header_sent:
+            self._header_sent = True
+            data = wav_streaming_header(self.sample_rate) + pcm
+        else:
+            data = pcm
+        return base64_chunk(data)
+
     async def _run_text(self, text: str) -> None:
+        response_id = uuid.uuid4().hex[:12]
+        await self.outq.put({"type": "response.created", "response_id": response_id})
         try:
             iterator = iterate_in_threadpool(
                 self.engine.stream(
                     text,
                     voice=self.voice_id,
                     speed=self.speed,
+                    temperature=self.temperature,
                     streaming=True,
                 )
             )
             async for chunk in iterator:
-                pcm = to_pcm16le(chunk)
-                if self.encoder is not None:
-                    data = await run_in_threadpool(self.encoder.write, pcm)
-                elif self.fmt != "pcm" and not self._header_sent:
-                    # Only the wav path gets the sentinel header; pcm is
-                    # headerless raw PCM16LE and never carries one.
-                    data = wav_streaming_header(self.engine.sample_rate) + pcm
-                    self._header_sent = True
-                else:
-                    data = pcm
-                if data:
+                # Resample, PCM conversion and framing all run in the
+                # threadpool: numpy work must never block the asyncio loop.
+                audio = await run_in_threadpool(self._chunk_payload, chunk)
+                if audio:
                     await self.outq.put(
                         {
-                            "type": "speech.audio.delta",
-                            "audio": base64_chunk(data),
+                            "type": "response.output_audio.delta",
+                            "audio": audio,
                             "format": self.fmt,
                         }
                     )
-            await self.outq.put({"type": "speech.audio.done"})
+            await self.outq.put({"type": "response.output_audio.done"})
+            await self.outq.put(
+                {
+                    "type": "response.done",
+                    "status": "completed",
+                    "response_id": response_id,
+                }
+            )
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             await self.outq.put(
                 {"type": "error", "message": str(exc), "code": "synthesis_failed"}
+            )
+            await self.outq.put(
+                {
+                    "type": "response.done",
+                    "status": "failed",
+                    "response_id": response_id,
+                }
             )
 
     async def _close_encoder(self) -> None:
@@ -516,7 +702,7 @@ class _WsSession:
         if tail:
             await self.outq.put(
                 {
-                    "type": "speech.audio.delta",
+                    "type": "response.output_audio.delta",
                     "audio": base64_chunk(tail),
                     "format": self.fmt,
                 }

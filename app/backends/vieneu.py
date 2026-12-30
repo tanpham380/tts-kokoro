@@ -34,6 +34,13 @@ logger = logging.getLogger("vieneu_server.backends.vieneu")
 #: The v3 Turbo backbone emits 48 kHz float32. Fixed for the whole server.
 SAMPLE_RATE = 48000
 
+#: The SDK re-splits each engine group at sentence boundaries below this
+#: character count and joins the pieces with natural pauses (0.3 s minor,
+#: 0.5 s sentence, 0.7 s paragraph). A large value keeps a whole group as one
+#: chunk, which reads flat and robotic; 160 restores the breath between
+#: sentences while one short sentence still decodes as a single chunk.
+SDK_CHUNK_CHARS = 160
+
 #: Sentence terminators the splitter breaks on. The terminator stays with the
 #: sentence it ends.
 _SENTENCE_END = re.compile(r"(?<=[.!?…])\s+|(?<=[.!?…])$|\n+")
@@ -201,20 +208,26 @@ class VieNeuDecoder:
         )
 
     def decode(
-        self, text: str, voice: str, speed: float, ref_audio: str | None = None
+        self,
+        text: str,
+        voice: str,
+        speed: float,
+        ref_audio: str | None = None,
+        temperature: float = 0.8,
     ) -> np.ndarray:
         """Synthesize one text chunk into one 48 kHz float32 array.
 
         ``speed`` is not an SDK argument on v3 Turbo (its ``**kwargs`` would
         swallow it silently); a speed other than 1.0 resamples the decoded
-        array in the time domain after the call. ``max_chars=1024`` keeps
-        each engine group one SDK chunk, so the SDK does not re-split at its
-        own 256-char boundary.
+        array in the time domain after the call. ``max_chars=SDK_CHUNK_CHARS``
+        lets the SDK re-split a grouped chunk at sentence boundaries and insert
+        its natural pauses; ``temperature`` drives the backbone sampling.
         """
         kwargs: dict[str, Any] = {
             "voice": voice,
             "apply_watermark": self.watermark,
-            "max_chars": 1024,
+            "max_chars": SDK_CHUNK_CHARS,
+            "temperature": temperature,
         }
         if ref_audio:
             kwargs["ref_audio"] = ref_audio
@@ -222,7 +235,12 @@ class VieNeuDecoder:
         return _resample(np.asarray(audio, dtype=np.float32), speed)
 
     def decode_stream(
-        self, text: str, voice: str, speed: float, ref_audio: str | None = None
+        self,
+        text: str,
+        voice: str,
+        speed: float,
+        ref_audio: str | None = None,
+        temperature: float = 0.8,
     ) -> Iterator[np.ndarray]:
         """Yield 48 kHz float32 chunks as the SDK generates them.
 
@@ -232,7 +250,8 @@ class VieNeuDecoder:
         kwargs: dict[str, Any] = {
             "voice": voice,
             "apply_watermark": self.watermark,
-            "max_chars": 1024,
+            "max_chars": SDK_CHUNK_CHARS,
+            "temperature": temperature,
         }
         if ref_audio:
             kwargs["ref_audio"] = ref_audio
@@ -240,7 +259,12 @@ class VieNeuDecoder:
             yield _resample(np.asarray(chunk, dtype=np.float32), speed)
 
     def decode_batch(
-        self, texts: list[str], voice: str, speed: float, ref_audio: str | None = None
+        self,
+        texts: list[str],
+        voice: str,
+        speed: float,
+        ref_audio: str | None = None,
+        temperature: float = 0.8,
     ) -> list[np.ndarray]:
         """Synthesize many texts in one batched call (GPU path only).
 
@@ -252,7 +276,8 @@ class VieNeuDecoder:
         kwargs: dict[str, Any] = {
             "voice": voice,
             "apply_watermark": self.watermark,
-            "max_chars": 1024,
+            "max_chars": SDK_CHUNK_CHARS,
+            "temperature": temperature,
         }
         if ref_audio:
             kwargs["ref_audio"] = ref_audio
@@ -268,11 +293,11 @@ class VieNeuDecoder:
 
 
 def _resample(audio: np.ndarray, speed: float) -> np.ndarray:
-    """Time-domain resample when ``speed != 1.0``; untouched at 1.0.
+    """Pitch-preserving time stretch when ``speed != 1.0``; untouched at 1.0.
 
     The native output contract keeps speed == 1.0 byte-exact; any other
-    speed scales the length by ``1/speed`` and keeps the pitch (linear
-    interpolation over the sample index, see :func:`app.audio.resample_time`).
+    speed scales the length by ``1/speed`` and keeps the pitch (ffmpeg
+    ``atempo`` phase stretch, see :func:`app.audio.resample_time`).
     """
     if speed == 1.0:
         return audio

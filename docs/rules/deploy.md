@@ -4,13 +4,13 @@
 
 | File | Base | Runtime |
 |---|---|---|
-| `Dockerfile` | `python:3.11-slim` | GPU: `pip install .[cuda]` (torch 2.8.0), `VIENEU_PRECISION=fp32` |
-| `Dockerfile.cpu` | `python:3.11-slim` | CPU: `pip install .` (torch-free ONNX), `VIENEU_PRECISION=int8`, `DEVICE=cpu` |
+| `Dockerfile` | `python:3.11-slim` | GPU: `pip install .[cuda]` (torch 2.8.0), fp32 backbone |
+| `Dockerfile.cpu` | `python:3.11-slim` | CPU: `pip install .` (torch-free ONNX), int8 backbone, `DEVICE=cpu` |
 
 Both install `ffmpeg` (lossy codecs: mp3, opus, aac), `curl` (healthcheck) and
 `ca-certificates`. Neither image carries weights: GPUStack mounts the model at
 `{{model_path}}` and feeds it through `VIENEU_REPO`. `HF_HOME=/cache/huggingface`
-and `TRAIN_DATA_DIR=/cache/train` are declared `VOLUME`s; keep them in step with
+and the training data dir are declared `VOLUME`s; keep them in step with
 `docker/docker-compose.yaml`.
 
 The CPU image installs no torch wheel at all — the SDK runs its pre-exported
@@ -35,7 +35,7 @@ the custom backend `VieNeu-TTS-v3-Turbo-custom`. The run command is
 `uvicorn app.server:app --host 0.0.0.0 --port {{port}} --log-level info`. The
 server loads the model and warms it **synchronously before the port opens**, so
 `health_check_path: /v1/models` answers `200` from the first probe; GPUStack
-retries the check until the port responds. `PRELOAD=false` remains available
+retries the check until the port responds. The synchronous preload remains
 for model-free deployments: health, models, voices, config and metrics serve,
 synthesis sheds `503`. `VIENEU_REPO: "{{model_path}}"` and `SERVED_MODEL_NAME:
 "{{model_name}}"` reach the server through the environment. Every `/v1/*`

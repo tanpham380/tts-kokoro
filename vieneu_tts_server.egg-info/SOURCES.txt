@@ -1,6 +1,7 @@
 README.md
 pyproject.toml
 app/__init__.py
+app/adaptive.py
 app/audio.py
 app/cache.py
 app/cli.py
@@ -23,6 +24,7 @@ app/routers/openai_compat.py
 app/routers/product.py
 migrations/env.py
 migrations/versions/0001_init.py
+tests/test_adaptive.py
 tests/test_audio.py
 tests/test_backend_vieneu.py
 tests/test_config.py

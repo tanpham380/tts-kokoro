@@ -31,15 +31,30 @@ class Decoder(Protocol):
     sample_rate: int
 
     def decode(
-        self, text: str, voice: str, speed: float, ref_audio: str | None = None
+        self,
+        text: str,
+        voice: str,
+        speed: float,
+        ref_audio: str | None = None,
+        temperature: float = 0.8,
     ) -> np.ndarray: ...
 
     def decode_stream(
-        self, text: str, voice: str, speed: float, ref_audio: str | None = None
+        self,
+        text: str,
+        voice: str,
+        speed: float,
+        ref_audio: str | None = None,
+        temperature: float = 0.8,
     ) -> Iterator[np.ndarray]: ...
 
     def decode_batch(
-        self, texts: list[str], voice: str, speed: float, ref_audio: str | None = None
+        self,
+        texts: list[str],
+        voice: str,
+        speed: float,
+        ref_audio: str | None = None,
+        temperature: float = 0.8,
     ) -> list[np.ndarray]:
         """Many texts in one batched call; the micro-batcher's GPU path."""
         ...

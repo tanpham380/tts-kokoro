@@ -288,17 +288,17 @@ def test_speech_accepts_create_speech_body_with_sse(tmp_path):
     assert response.headers["content-type"].startswith("text/event-stream")
     assert response.headers["x-accel-buffering"] == "no"
     body = response.text
-    assert "event: speech.audio.delta" in body
+    assert "event: response.output_audio.delta" in body
     deltas = [
         json.loads(line.removeprefix("data: "))
         for line in body.splitlines()
         if line.startswith("data: {")
     ]
-    assert deltas[0]["type"] == "speech.audio.delta"
+    assert deltas[0]["type"] == "response.output_audio.delta"
     assert base64.b64decode(deltas[0]["audio"]) == to_pcm16le(
         np.array([0.0, 0.5, -0.5, 1.0], dtype=np.float32)
     )
-    assert "event: speech.audio.done" in body
+    assert "event: response.output_audio.done" in body
     assert body.rstrip().endswith("data: [DONE]")
 
 
@@ -420,34 +420,26 @@ def test_voices_route_lists_presets(tmp_path):
     assert client.get("/v1/audio/voices").json()["data"] == data
 
 
-def test_config_get_and_patch(tmp_path):
-    client, engine, _decoder, _trainer = make_client(tmp_path)
+def test_config_get_announces_state_read_only(tmp_path):
+    client, _engine, _decoder, _trainer = make_client(tmp_path)
     snapshot = client.get("/v1/config").json()
-    assert snapshot["chunk_target_phonemes"] == 200
+    assert snapshot["sample_rate"] == 48000
+    assert snapshot["speed_range"] == [0.25, 4.0]
+    assert snapshot["adaptive"]["chunk_target"] == 200
+    assert snapshot["adaptive"]["chunk_min"] == 100
+    assert snapshot["adaptive"]["chunk_max"] == 510
+    assert "max_queue" in snapshot
+    assert "max_ws_sessions" in snapshot
+    # No manual dynamic config any more: PATCH is gone.
+    assert (
+        client.patch("/v1/config", json={"max_inflight_requests": 8}).status_code == 405
+    )
 
-    patched = client.patch("/v1/config", json={"chunk_target_phonemes": 100})
-    assert patched.status_code == 200
-    assert patched.json()["chunk_target_phonemes"] == 100
-    assert engine.runtime.chunk_target_phonemes == 100
 
-    bad = client.patch("/v1/config", json={"chunk_target_phonemes": 9999})
-    assert bad.status_code == 400
-    assert bad.json()["error"]["code"] == "invalid_config"
-    unknown = client.patch("/v1/config", json={"nope": 1})
-    assert unknown.status_code == 400
-
-
-def test_config_patch_needs_admin_auth_when_api_key_set(tmp_path):
+def test_config_get_needs_auth_when_api_key_set(tmp_path):
     client, _engine, _decoder, _trainer = make_client(tmp_path, api_key="secret")
     assert client.get("/v1/config").status_code == 401
-    assert (
-        client.patch("/v1/config", json={"max_inflight_requests": 8}).status_code == 401
-    )
-    ok = client.patch(
-        "/v1/config",
-        json={"max_inflight_requests": 8},
-        headers={"X-Api-Key": "secret"},
-    )
+    ok = client.get("/v1/config", headers={"X-Api-Key": "secret"})
     assert ok.status_code == 200
 
 
@@ -468,28 +460,59 @@ def test_metrics_endpoints(tmp_path):
 # -- WebSocket ------------------------------------------------------------------------
 
 
-def test_ws_start_append_done_end(tmp_path):
+def test_ws_session_created_update_and_audio_flow(tmp_path):
     client, _engine, decoder, _trainer = make_client(tmp_path)
     known_decoder(decoder)
     with client.websocket_connect("/v1/audio/speech/ws") as ws:
-        ws.send_json({"type": "start", "voice": "Hải Đăng"})
-        assert ws.receive_json()["type"] == "ready"
-        ws.send_json({"type": "append", "text": "Xin chào."})
+        # The server announces its full configuration first.
+        created = ws.receive_json()
+        assert created["type"] == "session.created"
+        assert created["session"]["sample_rate"] == 48000
+        assert created["session"]["speed_range"] == [0.25, 4.0]
+        assert created["session"]["adaptive"]["chunk_target"] == 200
+        # The client negotiates per-session parameters.
+        ws.send_json({"type": "session.update", "session": {"voice": "Hải Đăng"}})
+        updated = ws.receive_json()
+        assert updated["type"] == "session.updated"
+        assert updated["session"]["voice"] == "Hải Đăng"
+        assert updated["session"]["sample_rate"] == 48000
+        # Text in, audio out.
+        ws.send_json({"type": "input_text.append", "text": "Xin chào."})
         types = []
         while True:
             message = ws.receive_json()
             types.append(message["type"])
-            if message["type"] == "speech.audio.done":
+            if message["type"] == "response.done":
                 break
-        assert "speech.audio.delta" in types
+        assert "response.created" in types
+        assert "response.output_audio.delta" in types
+        assert "response.output_audio.done" in types
+        assert message["status"] == "completed"
         ws.send_json({"type": "end"})
         assert ws.receive_json()["type"] == "closed"
+
+
+def test_ws_session_update_clamps_speed_and_rejects_bad_format(tmp_path):
+    client, _engine, _decoder, _trainer = make_client(tmp_path)
+    with client.websocket_connect("/v1/audio/speech/ws") as ws:
+        ws.receive_json()  # session.created
+        ws.send_json(
+            {"type": "session.update", "session": {"voice": "Hải Đăng", "speed": 9.0}}
+        )
+        updated = ws.receive_json()
+        assert updated["type"] == "session.updated"
+        assert updated["session"]["speed"] == 4.0  # OpenAI upper bound
+        ws.send_json({"type": "session.update", "session": {"response_format": "ogg"}})
+        error = ws.receive_json()
+        assert error["type"] == "error"
+        assert error["code"] == "invalid_session"
 
 
 def test_ws_unknown_voice_reports_error(tmp_path):
     client, _engine, _decoder, _trainer = make_client(tmp_path)
     with client.websocket_connect("/v1/audio/speech/ws") as ws:
-        ws.send_json({"type": "start", "voice": "không-tồn-tại"})
+        ws.receive_json()  # session.created
+        ws.send_json({"type": "session.update", "session": {"voice": "không-tồn-tại"}})
         message = ws.receive_json()
         assert message["type"] == "error"
         assert message["code"] == "invalid_voice"
@@ -499,24 +522,33 @@ def test_ws_cancel_is_barge_in_and_session_survives(tmp_path):
     client, _engine, decoder, _trainer = make_client(tmp_path)
     decoder.gate = threading.Event()
     with client.websocket_connect("/v1/audio/speech/ws") as ws:
-        ws.send_json({"type": "start", "voice": "Hải Đăng"})
-        assert ws.receive_json()["type"] == "ready"
-        ws.send_json({"type": "append", "text": "Câu đầu tiên."})
+        ws.receive_json()  # session.created
+        ws.send_json({"type": "session.update", "session": {"voice": "Hải Đăng"}})
+        assert ws.receive_json()["type"] == "session.updated"
+        ws.send_json({"type": "input_text.append", "text": "Câu đầu tiên."})
         # The job blocks on the gate; cancel it (barge-in).
         time.sleep(0.1)
-        ws.send_json({"type": "cancel"})
+        ws.send_json({"type": "response.cancel"})
         decoder.gate.set()
         time.sleep(0.1)
+        # The cancelled job reports response.done cancelled (after the
+        # response.created it already emitted).
+        while True:
+            cancelled = ws.receive_json()
+            if cancelled["type"] == "response.done":
+                break
+        assert cancelled["status"] == "cancelled"
         # The session still works: a new append produces audio.
         decoder.gate = None
-        ws.send_json({"type": "append", "text": "Câu thứ hai."})
+        ws.send_json({"type": "input_text.append", "text": "Câu thứ hai."})
         types = []
         while True:
             message = ws.receive_json()
             types.append(message["type"])
-            if message["type"] == "speech.audio.done":
+            if message["type"] == "response.done":
                 break
-        assert "speech.audio.delta" in types
+        assert "response.output_audio.delta" in types
+        assert message["status"] == "completed"
         ws.send_json({"type": "end"})
         assert ws.receive_json()["type"] == "closed"
 
@@ -530,6 +562,116 @@ def test_ws_auth_rejects_bad_key(tmp_path):
         client.websocket_connect("/v1/audio/speech/ws") as ws,
     ):
         ws.receive_json()
+
+
+def test_realtime_path_is_the_standard_ws_alias(tmp_path):
+    client, _engine, decoder, _trainer = make_client(tmp_path)
+    known_decoder(decoder)
+    with client.websocket_connect("/v1/realtime") as ws:
+        created = ws.receive_json()
+        assert created["type"] == "session.created"
+        assert 16000 in created["session"]["sample_rates"]
+        ws.send_json(
+            {
+                "type": "session.update",
+                "session": {"voice": "Hải Đăng", "sample_rate": 16000},
+            }
+        )
+        updated = ws.receive_json()
+        assert updated["type"] == "session.updated"
+        assert updated["session"]["sample_rate"] == 16000
+        ws.send_json({"type": "input_text.append", "text": "Xin chào."})
+        types = []
+        while True:
+            message = ws.receive_json()
+            types.append(message["type"])
+            if message["type"] == "response.done":
+                break
+        assert "response.output_audio.delta" in types
+        ws.send_json({"type": "end"})
+        assert ws.receive_json()["type"] == "closed"
+
+
+def test_speech_sample_rate_extension_resamples_to_telephony_band(tmp_path):
+    client, _engine, decoder, _trainer = make_client(tmp_path)
+    known_decoder(decoder)  # 4 samples at 48 kHz
+    response = client.post(
+        "/v1/audio/speech",
+        json={
+            "model": "tts-1",
+            "input": "Xin chào.",
+            "voice": "Hải Đăng",
+            "response_format": "pcm",
+            "sample_rate": 16000,
+        },
+    )
+    assert response.status_code == 200
+    assert response.headers["x-sample-rate"] == "16000"
+    # 4 samples at 48 kHz become 1 sample (2 bytes) at 16 kHz.
+    assert len(response.content) == 2
+    bad = client.post(
+        "/v1/audio/speech",
+        json={
+            "model": "tts-1",
+            "input": "Xin chào.",
+            "voice": "Hải Đăng",
+            "sample_rate": 12000,
+        },
+    )
+    assert bad.status_code == 422
+
+
+def test_temperature_extension_is_validated_and_cached_separately(tmp_path):
+    client, _engine, decoder, _trainer = make_client(tmp_path)
+    known_decoder(decoder)
+    body = {
+        "model": "tts-1",
+        "input": "Xin chào.",
+        "voice": "Hải Đăng",
+        "response_format": "pcm",
+    }
+    first = client.post("/v1/audio/speech", json={**body, "temperature": 1.2})
+    assert first.status_code == 200
+    assert first.headers["x-cache"] == "MISS"
+    again = client.post("/v1/audio/speech", json={**body, "temperature": 1.2})
+    assert again.headers["x-cache"] == "HIT"
+    other = client.post("/v1/audio/speech", json={**body, "temperature": 0.5})
+    assert other.headers["x-cache"] == "MISS"
+    bad = client.post("/v1/audio/speech", json={**body, "temperature": 9})
+    assert bad.status_code == 422
+
+
+def test_ws_session_update_sets_temperature(tmp_path):
+    client, _engine, decoder, _trainer = make_client(tmp_path)
+    known_decoder(decoder)
+    with client.websocket_connect("/v1/realtime") as ws:
+        created = ws.receive_json()
+        assert created["session"]["temperature_range"] == [0.2, 1.5]
+        ws.send_json({"type": "session.update", "session": {"temperature": 9}})
+        error = ws.receive_json()
+        assert error["type"] == "error"
+        assert error["code"] == "invalid_session"
+        ws.send_json({"type": "session.update", "session": {"temperature": 1.4}})
+        updated = ws.receive_json()
+        assert updated["type"] == "session.updated"
+        assert updated["session"]["temperature"] == 1.4
+
+
+def test_ws_session_cap_refuses_extra_sessions(tmp_path):
+    from starlette.websockets import WebSocketDisconnect
+
+    client, _engine, _decoder, _trainer = make_client(tmp_path, max_ws_sessions=1)
+    first = client.websocket_connect("/v1/audio/speech/ws")
+    ws = first.__enter__()
+    assert ws.receive_json()["type"] == "session.created"
+    with pytest.raises(WebSocketDisconnect):
+        second = client.websocket_connect("/v1/audio/speech/ws")
+        second.__enter__()
+        assert second.receive_json()["code"] == "too_many_sessions"
+        second.receive_json()  # the close frame raises
+    ws.send_json({"type": "end"})
+    assert ws.receive_json()["type"] == "closed"
+    first.__exit__(None, None, None)
 
 
 # -- web UI ----------------------------------------------------------------------

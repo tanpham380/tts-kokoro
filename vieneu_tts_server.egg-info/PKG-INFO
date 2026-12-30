@@ -11,6 +11,7 @@ Requires-Dist: fastapi>=0.115
 Requires-Dist: uvicorn[standard]>=0.30
 Requires-Dist: numpy>=1.24
 Requires-Dist: soundfile>=0.12
+Requires-Dist: soxr>=0.3
 Requires-Dist: huggingface_hub>=0.23
 Requires-Dist: vieneu==3.9.2
 Requires-Dist: onnxruntime<1.24,>=1.20
@@ -62,7 +63,7 @@ acoustic decoder and a `MOSS-Audio-Tokenizer-Nano` codec at **48 kHz**.
   export as `merged/` + `merged/voices_v3_turbo.json`, so clients call them
   by name with no reference audio.
 - **Native output.** Decoder 48 kHz samples reach clients by plain
-  concatenation. Watermark is off by default (`VIENEU_WATERMARK=1` opts in).
+  concatenation. Watermark is off (fixed).
   `speed != 1.0` applies a documented time-domain resample after decode.
 - **Production hardening.** Startup warmup with a cold-start budget, decode
   retries and a circuit breaker, backpressure with `503` + `Retry-After`,

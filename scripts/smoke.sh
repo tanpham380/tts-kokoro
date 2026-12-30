@@ -83,7 +83,7 @@ SSE_EVENTS=$(curl -fsS -N -X POST "$BASE_URL/v1/audio/speech" \
     "voice": "Mai Anh",
     "stream": true,
     "stream_format": "sse"
-  }' | grep -c "speech.audio.delta" || true)
+  }' | grep -c "response.output_audio.delta" || true)
 if [ "$SSE_EVENTS" -ge 1 ]; then
   echo "   [OK] SSE stream emitted $SSE_EVENTS audio deltas"
 else

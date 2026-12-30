@@ -33,7 +33,7 @@ acoustic decoder and a `MOSS-Audio-Tokenizer-Nano` codec at **48 kHz**.
   export as `merged/` + `merged/voices_v3_turbo.json`, so clients call them
   by name with no reference audio.
 - **Native output.** Decoder 48 kHz samples reach clients by plain
-  concatenation. Watermark is off by default (`VIENEU_WATERMARK=1` opts in).
+  concatenation. Watermark is off (fixed).
   `speed != 1.0` applies a documented time-domain resample after decode.
 - **Production hardening.** Startup warmup with a cold-start budget, decode
   retries and a circuit breaker, backpressure with `503` + `Retry-After`,

@@ -271,7 +271,7 @@ class VoiceRegistry:
 
     @property
     def lock(self) -> threading.RLock:
-        """The swap lock. PATCH /v1/config takes it alongside its own."""
+        """The swap lock. Hot reloads take it alongside the registry swap."""
         return self._lock
 
     def entries(self) -> tuple[VoiceEntry, ...]:

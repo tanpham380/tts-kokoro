@@ -36,8 +36,8 @@ class FakeDecoder:
     sample_rate = 48000
 
     def __init__(self, chunk_samples: int = 4800) -> None:
-        self.calls: list[tuple[str, str, float, str | None]] = []
-        self.batches: list[tuple[list[str], str, float, str | None]] = []
+        self.calls: list[tuple[str, str, float, str | None, float]] = []
+        self.batches: list[tuple[list[str], str, float, str | None, float]] = []
         self.chunk_samples = chunk_samples
         self.gate: threading.Event | None = None
         self.entered = threading.Event()
@@ -54,9 +54,14 @@ class FakeDecoder:
         return (rng.standard_normal(self.chunk_samples) * 0.5).astype(np.float32)
 
     def decode(
-        self, text: str, voice: str, speed: float, ref_audio: str | None = None
+        self,
+        text: str,
+        voice: str,
+        speed: float,
+        ref_audio: str | None = None,
+        temperature: float = 0.8,
     ) -> np.ndarray:
-        self.calls.append((text, voice, speed, ref_audio))
+        self.calls.append((text, voice, speed, ref_audio, temperature))
         self.entered.set()
         self._maybe_fail()
         if self.gate is not None:
@@ -64,9 +69,14 @@ class FakeDecoder:
         return self._samples(text)
 
     def decode_stream(
-        self, text: str, voice: str, speed: float, ref_audio: str | None = None
+        self,
+        text: str,
+        voice: str,
+        speed: float,
+        ref_audio: str | None = None,
+        temperature: float = 0.8,
     ):
-        self.calls.append((text, voice, speed, ref_audio))
+        self.calls.append((text, voice, speed, ref_audio, temperature))
         self.entered.set()
         self._maybe_fail()
         if self.gate is not None:
@@ -77,9 +87,14 @@ class FakeDecoder:
             yield audio[start : start + half]
 
     def decode_batch(
-        self, texts: list[str], voice: str, speed: float, ref_audio: str | None = None
+        self,
+        texts: list[str],
+        voice: str,
+        speed: float,
+        ref_audio: str | None = None,
+        temperature: float = 0.8,
     ) -> list[np.ndarray]:
-        self.batches.append((texts, voice, speed, ref_audio))
+        self.batches.append((texts, voice, speed, ref_audio, temperature))
         self.entered.set()
         self._maybe_fail()
         if self.gate is not None:
@@ -107,6 +122,10 @@ class FakeSDK:
         self.calls.append(("infer_stream", text, kwargs))
         yield np.full(2400, 0.25, dtype=np.float32)
         yield np.full(2400, 0.5, dtype=np.float32)
+
+    def infer_batch(self, texts, **kwargs):
+        self.calls.append(("infer_batch", texts, kwargs))
+        return [np.full(4800, 0.25, dtype=np.float32) for _ in texts]
 
     def list_preset_voices(self) -> list[tuple[str, str]]:
         return list(self.presets)

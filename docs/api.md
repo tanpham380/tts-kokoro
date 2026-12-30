@@ -20,21 +20,38 @@ prefix `/model/proxy/<route>/...` verbatim.
 
 ## `POST /v1/audio/speech`
 
-Synthesize speech. JSON body:
+Synthesize speech. JSON body (OpenAI-standard fields):
 
 | Field | Type | Default | Notes |
 |---|---|---|---|
 | `model` | str | served name | accepted: served name, model path, basename, `tts-1`, `tts-1-hd`; else `404 model_not_found` |
-| `input` | str | — | required; aliases `text`, `prompt`; max `MAX_TEXT_CHARS` chars else `413 input_too_long` |
+| `input` | str | — | required; max `MAX_TEXT_CHARS` chars else `413 input_too_long` |
 | `voice` | str | default voice | preset id, cloned id, or trained voice id; unknown → `400` |
-| `speed` | float | 1.0 | clamped to `0.25..SPEED_MAX` (default max 4.0) |
-| `response_format` | str | `mp3` | `mp3`, `wav`, `flac`, `aac`, `opus`, `pcm`; alias `format` |
-| `stream` | bool | false | alias `enable_streaming` |
+| `speed` | float | 1.0 | clamped to the OpenAI-standard `0.25..4.0` |
+| `response_format` | str | `mp3` | `mp3`, `wav`, `flac`, `aac`, `opus`, `pcm` |
+| `instructions` | str | null | accepted and ignored: v3 Turbo has no instruction path |
+
+Four documented server extensions:
+
+| Field | Type | Default | Notes |
+|---|---|---|---|
+| `stream` | bool | false | stream the response instead of returning one file |
 | `stream_format` | str | `audio` | `sse` or `audio`; only when `stream` is true |
-| `language` | str | `vi` | `vi` or `en` |
-| `reference_audio` | str | null | path to a 3–8 s clip for cloned voices |
+| `reference_audio` | str | null | path or http(s) URL to a 3–8 s clip for cloned voices |
+| `sample_rate` | int | 48000 | output rate for telephony clients: `48000`, `24000`, `16000` or `8000` |
+| `temperature` | float | 0.8 | backbone sampling temperature, `0.2..1.5`: higher adds prosodic variation (more human), lower reads flat |
 
 Unknown fields are ignored.
+
+**Emotion cues**: drop `[cười]`, `[thở dài]` or `[hắng giọng]` anywhere in
+`input`. The SDK phonemizer turns them into `<|emotion_1|>`, `<|emotion_2|>`,
+`<|emotion_3|>` tokens and the backbone renders them (experimental).
+
+**Pauses**: the server groups sentences for throughput but hands each group to
+the SDK with a 160-character chunk budget, so the SDK re-splits it at sentence
+boundaries and inserts its natural pauses (0.3 s mid-sentence, 0.5 s between
+sentences, 0.7 s between paragraphs). A single short sentence still decodes as
+one chunk.
 
 **Batch** (`stream` false): the whole encoded file in one response body.
 
@@ -42,11 +59,11 @@ Unknown fields are ignored.
 header `X-Accel-Buffering: no`. Events:
 
 ```
-event: speech.audio.delta
-data: {"type": "speech.audio.delta", "audio": "<base64 PCM16LE>", "sample_rate": 48000}
+event: response.output_audio.delta
+data: {"type": "response.output_audio.delta", "audio": "<base64 PCM16LE>"}
 
-event: speech.audio.done
-data: {"type": "speech.audio.done", "sample_rate": 48000}
+event: response.output_audio.done
+data: {"type": "response.output_audio.done", "sample_rate": 48000}
 
 data: [DONE]
 ```
@@ -62,21 +79,40 @@ PCM16LE. Lossy codecs stream through one persistent ffmpeg encoder.
 (`server_busy`, `circuit_open`, `server_shutting_down`, `model_loading`,
 `model_unavailable`, `voice_requires_gpu`, `synthesis_timeout`).
 
-## `GET /v1/audio/speech/ws` (WebSocket)
+## `WS /v1/realtime` (alias `WS /v1/audio/speech/ws`)
 
-Bidirectional streaming with barge-in. Client messages:
+Realtime-style session with automatic config exchange and barge-in.
+`/v1/realtime` is the OpenAI Realtime standard path: GPUStack's Generic
+Proxy forwards it verbatim under `/model/proxy/<route_id>/v1/realtime`, so
+`wss://<gpustack>/model/proxy/<route>/v1/realtime` works without an extra
+proxy. The historical alias keeps working.
+
+On connect the server announces its full configuration:
+
+```
+{"type": "session.created", "session": {"sample_rate": 48000,
+ "sample_rates": [48000, 24000, 16000, 8000],
+ "response_formats": [...], "speed_range": [0.25, 4.0], "voice": "<default>",
+ "speed": 1.0, "response_format": "pcm", "max_text_chars": 20000,
+ "voices": 25, "adaptive": {"chunk_target": 200, "chunk_min": 100,
+ "chunk_max": 510, "ttfa_ewma": 0.0, "last_action": "hold"}}}
+```
+
+Client messages:
 
 | Message | Meaning |
 |---|---|
-| `{"type":"start","voice":...,"speed":...,"response_format":...}` | begin a session |
-| `{"type":"append","text":...}` | add text; flushed at a sentence terminator or past 400 chars |
-| `{"type":"flush"}` | flush the buffer immediately |
-| `{"type":"cancel"}` | instant barge-in: drops the running job |
+| `{"type":"session.update","session":{"voice":...,"speed":...,"response_format":...,"sample_rate":...,"temperature":...}}` | negotiate per-session parameters (`sample_rate` picks the telephony band, `temperature` the prosodic variation) |
+| `{"type":"input_text.append","text":...}` | add text; flushed at a sentence terminator or past 400 chars |
+| `{"type":"response.create"}` | flush the buffer immediately |
+| `{"type":"response.cancel"}` | instant barge-in: drops the running job |
 | `{"type":"end"}` | finish and close |
 
-Server messages: `ready`, `speech.audio.delta` (base64 PCM16LE),
-`speech.audio.done`, `error`, `closed`, and `keepalive` while idle. One
-active job per session keeps audio ordered.
+Server messages: `session.updated` (the effective session config),
+`response.created`, `response.output_audio.delta` (base64 PCM16LE),
+`response.output_audio.done`, `response.done` (`completed|cancelled|failed`),
+`error`, `closed`, and `keepalive` while idle. One active job per session
+keeps audio ordered.
 
 ## `GET /v1/voices` (alias `GET /v1/audio/voices`)
 
@@ -92,9 +128,9 @@ Train a LoRA voice. Multipart form: `name`, repeated `files` (audio clips,
 `transcripts` field (one line per clip). JSON body also works:
 `{"name":..., "clips":[{"file_b64":..., "file":..., "text":...}]}`.
 
-Limits: `TRAIN_CLIP_MAX_BYTES` (25 MiB) per clip and
-`TRAIN_TOTAL_MAX_BYTES` (200 MiB) total → `413 upload_too_large`. Filenames
-are sanitized; uploads are copied into the job dir, never linked.
+Limits: `MAX_UPLOAD_MB` (25 MiB) per clip and 8x that per batch →
+`413 upload_too_large`. Filenames are sanitized; uploads are copied into the
+job dir, never linked.
 
 Responses: job view (`id`, `name`, `state`, `reason`, `wer`, ...) with
 status `200`. Errors: `400 dataset_invalid` (per-clip reasons), `409` name
@@ -107,13 +143,18 @@ List jobs, poll one job, cancel one job. States:
 A failed job carries `reason` (`dataset_invalid`, `wer_gate`, `train_error`,
 `cancelled`, ...).
 
-## `GET /v1/config` / `PATCH /v1/config`
+## `GET /v1/config`
 
-`GET` returns the runtime tunables. `PATCH` (admin auth when `API_KEY` is set)
-updates them under the same lock as the registry hot reload, no restart:
-`chunk_target_phonemes`, `max_concurrency`, `max_inflight_requests`,
-`train_max_queue`, `train_max_concurrency`, `train_wer_max`, `default_voice`,
-`speed_max`, `precision`, `model_path`.
+Read-only announcement of the server configuration: `sample_rate`,
+`sample_rates`, `response_formats`, `speed_range`, voice count,
+`max_text_chars`, the announced scheduler fields (`max_queue`,
+`max_ws_sessions`, `train_*`, `default_voice`, `trained_pool_max`,
+`precision`, `model_path`),
+and the live adaptive state (`chunk_target`, `chunk_min`, `chunk_max`,
+`ttfa_ewma`, `last_action`). There is no `PATCH`: config is exchanged
+automatically — the WebSocket session negotiates per-session parameters
+(`session.update` / `session.updated`) and the adaptive controller moves the
+chunk target with load.
 
 ## `GET /v1/models`
 
@@ -130,8 +171,9 @@ loads or warms; `200` once ready. This is the GPUStack health check.
 ## `GET /ui`
 
 One static page (no framework): voice list with preview playback, synthesis
-form with live streaming playback, training upload with job polling, config
-edit, and the activity log. Static assets under `/ui/static/`.
+form with live streaming playback, training upload with job polling, a
+read-only config announcement, and the activity log. Static assets under
+`/ui/static/`.
 
 ## Ops
 
@@ -143,12 +185,14 @@ edit, and the activity log. Static assets under `/ui/static/`.
 | `GET /metrics` | JSON engine + training metrics |
 | `GET /metrics/prometheus` | Prometheus text exposition |
 
-## Environment (startup only)
+## Environment (the template)
 
-`HOST`, `PORT`, `API_KEY`, `TRAIN_DATA_DIR`, `LOG_LEVEL`, `VIENEU_REPO`,
-`DEVICE`, `VIENEU_PRECISION`, `SERVED_MODEL_NAME`, `PRELOAD`, `WARMUP`,
-`COLD_START_BUDGET_SECONDS`, `VIENEU_WATERMARK`, `DECODE_RETRIES`,
-`BREAKER_FAILURES`, `BREAKER_COOLDOWN`, `STREAM_KEEPALIVE_SECONDS`,
-`LOOP_STALL_THRESHOLD`, `LOG_JSON`, `TRAIN_CLIP_MAX_BYTES`,
-`TRAIN_TOTAL_MAX_BYTES`, `CORS_ORIGINS`. Everything else is runtime config
-via `PATCH /v1/config`.
+Required / basic: `MODEL_PATH` (alias `VIENEU_REPO`), `HF_TOKEN`, `API_KEY`.
+Optional operational: `SERVED_MODEL_NAME` (alias `MODEL_NAME`), `HOST`,
+`PORT`, `DEVICE`, `HF_HOME`, `LOG_LEVEL`. Resource protection, auto-tuned
+from hardware and overridable only when needed: `MAX_QUEUE`,
+`MAX_WS_SESSIONS`, `MAX_UPLOAD_MB`, `TORCH_COMPILE`,
+`SHUTDOWN_DRAIN_SECONDS`.
+
+Nothing else is configurable: precision follows `DEVICE`, the chunk target
+adapts at runtime, and the rest is announced read-only by `GET /v1/config`.

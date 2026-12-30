@@ -27,7 +27,7 @@ You are the **principal architect and algorithm designer** for `vieneu-tts-serve
   3. **G2P-first Vietnamese/English pipeline**: delegating all normalization and Vi/En code-switching to `sea-g2p` (no regex/TSV frontend), monitoring `dropped_words == 0`, referencing `vig2p` phonology only for diagnostics.
   4. **Seamless streaming & barge-in WebSocket**: asymmetric clause accumulation (400 chars), persistent `ffmpeg` stream encoders (`mp3`/`opus`/`aac`/`flac`), single-job-per-session ordering, immediate `cancel`.
   5. **Isolated LoRA voice training**: `queued → preparing → training → merging → registering → ready`, subprocess isolation so training (~6 GB VRAM) never OOMs inference (~1.1–2 GB), WER gate (`<= 0.30`), hot registry reload under lock.
-  6. **Dynamic runtime config**: minimal `.env`, startup `auto_tune`, and runtime `GET/PATCH /v1/config`.
+  6. **Automatic config exchange**: minimal `.env`, startup `auto_tune`, WebSocket `session.update`/`session.updated` negotiation, a read-only `GET /v1/config` announcement, and an adaptive controller that moves the chunk target with load.
 
 ## How you hand off to `python-coder`
 

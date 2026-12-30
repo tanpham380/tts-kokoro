@@ -3,7 +3,8 @@
 GPUStack appends ``--model-path``, ``--served-model-name``, ``--host`` and
 ``--port`` to the entrypoint, so those flags exist and win over the
 environment. A flag left unset stays ``None`` and ``Settings.from_env``
-still picks the value up.
+still picks the value up. The flag set mirrors the env template: nothing
+else is configurable from the command line.
 """
 
 from __future__ import annotations
@@ -28,18 +29,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--host")
     parser.add_argument("--port", type=int)
     parser.add_argument("--device", help="cuda | cuda:0 | mps | cpu | auto")
-    parser.add_argument("--precision", choices=("fp32", "int8"))
     parser.add_argument("--api-key")
-    parser.add_argument("--default-voice")
-    parser.add_argument("--max-concurrency", type=int)
-    parser.add_argument("--max-inflight", type=int)
-    parser.add_argument("--preload", action="store_true", default=None)
-    parser.add_argument("--no-preload", dest="preload", action="store_false")
-    parser.add_argument("--warmup", action="store_true", default=None)
-    parser.add_argument("--no-warmup", dest="warmup", action="store_false")
     parser.add_argument("--log-level")
-    parser.add_argument("--registry", help="path to data/voices.json")
-    parser.add_argument("--train-data-dir", help="root of per-job training storage")
     return parser
 
 
@@ -53,16 +44,8 @@ def main(argv: list[str] | None = None) -> int:
         "host",
         "port",
         "device",
-        "precision",
         "api_key",
-        "default_voice",
-        "max_concurrency",
-        "max_inflight_requests",
-        "preload",
-        "warmup",
         "log_level",
-        "registry_path",
-        "train_data_dir",
     ):
         value = getattr(args, name, None)
         if value is not None:

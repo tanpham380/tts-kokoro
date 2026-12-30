@@ -29,7 +29,7 @@ Record durable findings in `docs/research/`. Rewrite ideas independently; never 
 3. **Codec streaming & seams**: persistent `ffmpeg` encoder per WS session; verify `PCM16LE` clamping; measure clicks before opting into `SEAM_FADE`/`SEAM_TRIM`.
 4. **Bidirectional WS barge-in**: asymmetric clause accumulator (flush at sentence terminator or 400 chars), single active job per session, instant abort on `cancel`.
 5. **Serving + LoRA training on one GPU**: subprocess isolation, bounded train queue (`TRAIN_MAX_QUEUE=2`), WER gate (`<= 0.30`), atomic hot reload of `data/voices.json`.
-6. **Dynamic config**: minimal `.env`, startup `auto_tune`, runtime `GET/PATCH /v1/config` under lock.
+6. **Automatic config exchange**: minimal `.env`, startup `auto_tune`, WebSocket `session.update`/`session.updated`, read-only `GET /v1/config`, adaptive chunk target.
 
 ## 3. Required design spec template (handoff to `python-coder`)
 

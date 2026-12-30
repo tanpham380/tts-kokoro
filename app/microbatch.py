@@ -45,7 +45,7 @@ class MicroBatcher:
     def __init__(self, window_seconds: float = 0.02) -> None:
         self.window = window_seconds
         self._lock = threading.Lock()
-        self._pending: list[tuple[Any, str, str, float, str | None, Future]] = []
+        self._pending: list[tuple[Any, str, str, float, str | None, float, Future]] = []
         self._timer: threading.Timer | None = None
         #: Observability: batches actually decoded and requests they held.
         self.batches = 0
@@ -58,11 +58,14 @@ class MicroBatcher:
         voice: str,
         speed: float,
         ref_audio: str | None,
+        temperature: float = 0.8,
     ) -> Any:
         """Queue one offline decode; block until its batch result arrives."""
         future: Future = Future()
         with self._lock:
-            self._pending.append((decoder, text, voice, speed, ref_audio, future))
+            self._pending.append(
+                (decoder, text, voice, speed, ref_audio, temperature, future)
+            )
             self.requests += 1
             if self._timer is None:
                 self._timer = threading.Timer(self.window, self._drain)
@@ -78,23 +81,39 @@ class MicroBatcher:
             return
         groups: dict[tuple, list] = {}
         for item in batch:
-            decoder, text, voice, speed, ref_audio, _future = item
-            # Same decoder, voice, reference, speed and length bucket share
-            # one batch: a different speed must not ride along a 1.0 batch.
-            key = (id(decoder), voice, speed, ref_audio, _bucket(len(text)))
+            decoder, text, voice, speed, ref_audio, temperature, _future = item
+            # Same decoder, voice, reference, speed, temperature and length
+            # bucket share one batch: a different speed or temperature must
+            # not ride along a 1.0 / 0.8 batch.
+            key = (
+                id(decoder),
+                voice,
+                speed,
+                ref_audio,
+                temperature,
+                _bucket(len(text)),
+            )
             groups.setdefault(key, []).append(item)
         for items in groups.values():
             decoder = items[0][0]
-            texts = [item[1] for item in items[:MAX_GROUP]]
             voice = items[0][2]
             speed = items[0][3]
             ref_audio = items[0][4]
-            try:
-                results = decoder.decode_batch(texts, voice, speed, ref_audio)
-                for item, audio in zip(items, results, strict=False):
-                    item[5].set_result(audio)
-            except Exception as exc:  # one bad group must not kill the window
-                logger.warning("micro-batch failed", exc_info=True)
-                for item in items:
-                    item[5].set_exception(exc)
+            temperature = items[0][5]
+            # A group over MAX_GROUP is decoded in slices: slicing only the
+            # first MAX_GROUP items would leave every later future unresolved
+            # and its caller blocked forever.
+            for start in range(0, len(items), MAX_GROUP):
+                slice_items = items[start : start + MAX_GROUP]
+                texts = [item[1] for item in slice_items]
+                try:
+                    results = decoder.decode_batch(
+                        texts, voice, speed, ref_audio, temperature
+                    )
+                    for item, audio in zip(slice_items, results, strict=False):
+                        item[6].set_result(audio)
+                except Exception as exc:  # one bad slice must not kill the window
+                    logger.warning("micro-batch failed", exc_info=True)
+                    for item in slice_items:
+                        item[6].set_exception(exc)
             self.batches += 1

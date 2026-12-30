@@ -14,6 +14,8 @@ dependencies = [
     "uvicorn[standard]>=0.30",
     "numpy>=1.24",
     "soundfile>=0.12",
+    # Anti-aliased sample-rate conversion for the telephony band (48->16/8 kHz).
+    "soxr>=0.3",
     "huggingface_hub>=0.23",
     # VieNeu-TTS v3 Turbo SDK: 48 kHz inference, sea-g2p G2P, voice registry,
     # training helpers. Torch-free on CPU (ONNX); the GPU image adds CUDA torch.

@@ -112,7 +112,7 @@ async function streamSynth(body) {
       const line = block.split("\n").find((l) => l.startsWith("data: {"));
       if (!line) continue;
       const event = JSON.parse(line.slice(6));
-      if (event.type !== "speech.audio.delta") continue;
+      if (event.type !== "response.output_audio.delta") continue;
       bytes += playPcm(base64ToBytes(event.audio));
       nextTime = Math.max(nextTime, audioCtx.currentTime + 0.05);
     }
@@ -180,41 +180,21 @@ async function pollJob(id) {
   }
 }
 
-// -- config ------------------------------------------------------------------------
+// -- config (read-only announcement) ------------------------------------------------
 async function loadConfig() {
   const res = await fetch("/v1/config", { headers: headers() });
   if (!res.ok) return;
   const config = await res.json();
-  const form = $("config-form");
-  for (const name of [
-    "chunk_target_phonemes",
-    "max_inflight_requests",
-    "speed_max",
-    "train_wer_max",
-  ]) {
-    if (form.elements[name]) form.elements[name].value = config[name];
-  }
+  const adaptive = config.adaptive || {};
+  $("config-status").textContent = [
+    `sample_rate: ${config.sample_rate} Hz`,
+    `speed: ${config.speed_range ? config.speed_range.join("..") : "?"}`,
+    `chunk_target: ${adaptive.chunk_target} runes (min ${adaptive.chunk_min}, max ${adaptive.chunk_max}, ${adaptive.last_action || "?"})`,
+    `max_inflight: ${config.max_inflight_requests}`,
+    `train_wer_max: ${config.train_wer_max}`,
+    `voices: ${config.voices}`,
+  ].join("\n");
 }
-
-$("config-form").addEventListener("submit", async (event) => {
-  event.preventDefault();
-  const updates = {};
-  for (const name of [
-    "chunk_target_phonemes",
-    "max_inflight_requests",
-    "speed_max",
-    "train_wer_max",
-  ]) {
-    const value = $("config-form").elements[name].value;
-    if (value !== "") updates[name] = value;
-  }
-  const res = await fetch("/v1/config", {
-    method: "PATCH",
-    headers: headers(),
-    body: JSON.stringify(updates),
-  });
-  $("config-status").textContent = res.ok ? "đã lưu" : (await res.json()).error?.message;
-});
 
 // -- activity ------------------------------------------------------------------------
 async function loadActivity() {
@@ -235,4 +215,5 @@ async function loadActivity() {
 loadVoices().catch((e) => ($("status").textContent = String(e)));
 loadConfig();
 loadActivity();
+setInterval(loadConfig, 5000);
 setInterval(loadActivity, 5000);

@@ -3,7 +3,7 @@
 # GPU image: Python 3.11 + the vieneu SDK on CUDA torch (torch==2.8.0).
 #
 # GPUStack mounts the model at {{model_path}} and feeds it to the server
-# through the VIENEU_REPO env var; the image itself carries no weights.
+# through the MODEL_PATH env var; the image itself carries no weights.
 # ffmpeg powers the lossy codecs (mp3, aac, opus) for batch responses and the
 # persistent WebSocket encoder.
 # --------------------------------------------------------------------------- #
@@ -12,7 +12,6 @@ FROM python:3.11-slim
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     HF_HOME=/cache/huggingface \
-    TRAIN_DATA_DIR=/cache/train \
     HOST=0.0.0.0 \
     PORT=8880
 
@@ -29,10 +28,8 @@ COPY scripts ./scripts
 
 RUN pip install --no-cache-dir ".[cuda]"
 
-ENV VIENEU_PRECISION=fp32
-
 EXPOSE 8880
-VOLUME ["/cache/huggingface", "/cache/train"]
+VOLUME ["/cache/huggingface", "/srv/data/train"]
 HEALTHCHECK --interval=30s --timeout=5s --start-period=180s --retries=3 \
     CMD curl -fsS http://127.0.0.1:8880/health || exit 1
 

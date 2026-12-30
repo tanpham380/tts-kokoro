@@ -1,47 +1,35 @@
-"""Tests for Settings (env) and RuntimeConfig (dynamic tunables)."""
+"""Tests for the env template, auto_tune, and RuntimeConfig (announced state)."""
 
 import pytest
 
 from app.config import (
     CHUNK_TARGET_PHONEMES,
     DEFAULT_REPO_ID,
-    RUNTIME_TUNABLES,
+    RUNTIME_ANNOUNCED,
+    SPEED_MAX,
+    SPEED_MIN,
     RuntimeConfig,
     Settings,
+    auto_tune,
 )
 
+#: The whole env surface: the template and nothing else.
 ENV_VARS = (
-    "VIENEU_REPO",
     "MODEL_PATH",
+    "VIENEU_REPO",
+    "HF_TOKEN",
+    "API_KEY",
     "SERVED_MODEL_NAME",
     "MODEL_NAME",
-    "VIENEU_PRECISION",
-    "DEVICE",
-    "HF_TOKEN",
-    "PRELOAD",
-    "WARMUP",
-    "DEFAULT_VOICE",
-    "SPEED",
-    "MAX_TEXT_CHARS",
-    "MAX_CONCURRENCY",
-    "MAX_INFLIGHT_REQUESTS",
-    "SYNTHESIS_TIMEOUT",
-    "CACHE_MAX_ENTRIES",
-    "CACHE_MAX_BYTES",
-    "VOICES_REGISTRY",
-    "TRAINED_VOICES_DIR",
-    "TRAIN_DATA_DIR",
-    "TRAIN_MAX_QUEUE",
-    "TRAIN_MAX_CONCURRENCY",
-    "TRAIN_WER_MAX",
-    "WER_SCRIPT",
     "HOST",
     "PORT",
-    "API_KEY",
-    "ROUTE_NAME",
-    "CORS_ORIGINS",
+    "DEVICE",
     "LOG_LEVEL",
-    "LOG_JSON",
+    "MAX_QUEUE",
+    "MAX_WS_SESSIONS",
+    "MAX_UPLOAD_MB",
+    "TORCH_COMPILE",
+    "SHUTDOWN_DRAIN_SECONDS",
 )
 
 
@@ -55,29 +43,69 @@ def test_from_env_defaults(clean_env):
     settings = Settings.from_env()
     assert settings.model_path == DEFAULT_REPO_ID
     assert settings.port == 8880
+    assert settings.host == "0.0.0.0"
     assert settings.precision == "fp32"
     assert settings.api_key is None
-    assert settings.route_name is None
+    assert settings.max_queue > 0
+    assert settings.max_ws_sessions > 0
+    assert settings.max_upload_mb == 25
     assert settings.train_max_queue == 2
     assert settings.train_wer_max == 0.30
+    assert settings.chunk_target_phonemes == CHUNK_TARGET_PHONEMES
 
 
-def test_from_env_reads_the_startup_overrides(clean_env, monkeypatch):
-    monkeypatch.setenv("VIENEU_REPO", "/models/vieneu")
+def test_from_env_reads_the_template(clean_env, monkeypatch):
+    monkeypatch.setenv("MODEL_PATH", "/models/vieneu")
     monkeypatch.setenv("PORT", "9000")
-    monkeypatch.setenv("VIENEU_PRECISION", "int8")
+    monkeypatch.setenv("HOST", "127.0.0.1")
     monkeypatch.setenv("API_KEY", "secret")
-    monkeypatch.setenv("ROUTE_NAME", "route-42")
-    monkeypatch.setenv("TRAIN_DATA_DIR", "/cache/train")
+    monkeypatch.setenv("HF_TOKEN", "hf_x")
+    monkeypatch.setenv("SERVED_MODEL_NAME", "my-tts")
     monkeypatch.setenv("LOG_LEVEL", "debug")
+    monkeypatch.setenv("DEVICE", "cpu")
     settings = Settings.from_env()
     assert settings.model_path == "/models/vieneu"
     assert settings.port == 9000
-    assert settings.precision == "int8"
+    assert settings.host == "127.0.0.1"
     assert settings.api_key == "secret"
-    assert settings.route_name == "route-42"
-    assert settings.train_data_dir == "/cache/train"
+    assert settings.hf_token == "hf_x"
+    assert settings.served_model_name == "my-tts"
     assert settings.log_level == "debug"
+    assert settings.device == "cpu"
+    # precision follows DEVICE: int8 on the CPU ONNX path.
+    assert settings.precision == "int8"
+
+
+def test_vienu_repo_alias_still_works(clean_env, monkeypatch):
+    monkeypatch.setenv("VIENEU_REPO", "/old/alias")
+    assert Settings.from_env().model_path == "/old/alias"
+
+
+def test_resource_limits_are_overridable(clean_env, monkeypatch):
+    monkeypatch.setenv("MAX_QUEUE", "8")
+    monkeypatch.setenv("MAX_WS_SESSIONS", "2")
+    monkeypatch.setenv("MAX_UPLOAD_MB", "5")
+    monkeypatch.setenv("TORCH_COMPILE", "true")
+    monkeypatch.setenv("SHUTDOWN_DRAIN_SECONDS", "5")
+    settings = Settings.from_env()
+    assert settings.max_queue == 8
+    assert settings.max_ws_sessions == 2
+    assert settings.max_upload_mb == 5
+    assert settings.train_clip_max_bytes == 5 * 1024 * 1024
+    assert settings.train_total_max_bytes == 40 * 1024 * 1024
+    assert settings.torch_compile is True
+    assert settings.shutdown_drain_seconds == 5.0
+
+
+def test_auto_tune_scales_with_ram(monkeypatch):
+    monkeypatch.setattr("app.config._total_memory_bytes", lambda: 32 * 2**30)
+    tuned = auto_tune("cuda")
+    assert tuned["max_queue"] == 256
+    assert tuned["max_ws_sessions"] == 64
+    monkeypatch.setattr("app.config._total_memory_bytes", lambda: 4 * 2**30)
+    tuned = auto_tune(None)
+    assert tuned["max_queue"] == 64
+    assert tuned["max_ws_sessions"] == 16
 
 
 def test_merge_rejects_unknown_keys():
@@ -88,49 +116,13 @@ def test_merge_rejects_unknown_keys():
 
 
 def test_runtime_defaults_from_settings():
-    runtime = RuntimeConfig.from_settings(Settings(max_concurrency=2))
-    assert runtime.chunk_target_phonemes == CHUNK_TARGET_PHONEMES
-    assert runtime.max_concurrency == 2
-    assert runtime.max_inflight_requests == 256
+    runtime = RuntimeConfig.from_settings(Settings(max_queue=4))
+    assert runtime.max_queue == 4
     assert runtime.train_max_queue == 2
     assert runtime.train_wer_max == 0.30
+    assert set(runtime.snapshot()) == set(RUNTIME_ANNOUNCED)
 
 
-def test_apply_validates_and_coerces():
-    runtime = RuntimeConfig()
-    snapshot = runtime.apply(
-        {"chunk_target_phonemes": 150, "train_wer_max": 0.2, "speed_max": 2.5}
-    )
-    assert snapshot["chunk_target_phonemes"] == 150
-    assert snapshot["train_wer_max"] == 0.2
-    assert snapshot["speed_max"] == 2.5
-    # Strings coerce to the field type.
-    assert runtime.apply({"max_inflight_requests": "64"})["max_inflight_requests"] == 64
-    assert set(runtime.snapshot()) == set(RUNTIME_TUNABLES)
-
-
-@pytest.mark.parametrize(
-    "updates",
-    [
-        {"chunk_target_phonemes": 0},
-        {"chunk_target_phonemes": 511},
-        {"max_concurrency": 0},
-        {"max_inflight_requests": -1},
-        {"speed_max": 0.1},
-        {"speed_max": 4.5},
-        {"train_max_queue": -1},
-        {"train_max_concurrency": 0},
-        {"train_wer_max": 1.5},
-        {"precision": "fp16"},
-        {"default_voice": ""},
-        {"model_path": ""},
-        {"nope": 1},
-    ],
-)
-def test_apply_rejects_bad_values(updates):
-    runtime = RuntimeConfig()
-    before = runtime.snapshot()
-    with pytest.raises(ValueError):
-        runtime.apply(updates)
-    # Nothing was mutated by the rejected patch.
-    assert runtime.snapshot() == before
+def test_speed_bounds_are_the_openai_standard():
+    # OpenAI fixes speed at 0.25..4.0; the server clamps to the same range.
+    assert (SPEED_MIN, SPEED_MAX) == (0.25, 4.0)

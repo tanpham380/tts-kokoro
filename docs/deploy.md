@@ -6,11 +6,11 @@ VieNeu-TTS v3 Turbo server: one codebase, two images, one GPUStack backend.
 
 | Image | Build | Runtime |
 |---|---|---|
-| `phamthanhtanlop92/vieneu-tts-server:<tag>-gpu` | `Dockerfile` | CUDA torch 2.8.0, `VIENEU_PRECISION=fp32`, continuous batching, LoRA training |
-| `phamthanhtanlop92/vieneu-tts-server:<tag>-cpu` | `Dockerfile.cpu` | torch-free ONNX, `VIENEU_PRECISION=int8`, presets and clones only |
+| `phamthanhtanlop92/vieneu-tts-server:<tag>-gpu` | `Dockerfile` | CUDA torch 2.8.0, fp32 backbone, continuous batching, LoRA training |
+| `phamthanhtanlop92/vieneu-tts-server:<tag>-cpu` | `Dockerfile.cpu` | torch-free ONNX, int8 backbone, presets and clones only |
 
 Neither image carries weights. GPUStack mounts the model at `{{model_path}}`
-and passes it through `VIENEU_REPO`. `HF_HOME` and `TRAIN_DATA_DIR` are
+and passes it through `MODEL_PATH`. `HF_HOME` and the training data dir are
 volumes for the Hugging Face cache and training jobs.
 
 ## GPUStack backend
@@ -24,34 +24,44 @@ Import `deploy/gpustack-backend.yaml` on the Inference Backends page (or use
   `200` from the first probe; GPUStack retries until the port responds.
 - `VIENEU_REPO: "{{model_path}}"`, `SERVED_MODEL_NAME: "{{model_name}}"`.
 - Version `2.0.0` is `custom_framework: cuda`; `2.0.0-cpu` is
-  `custom_framework: cpu` with `DEVICE=cpu` and `VIENEU_PRECISION=int8`.
+  `custom_framework: cpu` with `DEVICE=cpu` (precision follows `DEVICE`).
 
 Every `/v1/*` route answers verbatim under the Generic Proxy prefix
 `/model/proxy/<route>/...`, so clients can use either form.
 
 ## Environment variables
 
-Startup-only knobs (everything else is `PATCH /v1/config` at runtime):
+The template. Required / basic:
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `HOST` / `PORT` | `0.0.0.0` / `8880` | bind address |
+| `MODEL_PATH` (alias `VIENEU_REPO`) | `pnnbao-ump/VieNeu-TTS-v3-Turbo` | HF repo or local checkpoint dir (`{{model_path}}` on GPUStack) |
+| `HF_TOKEN` | off | only for gated/private repos |
 | `API_KEY` | off | when set, all `/v1/*` and `/v1/voices/train*` routes need it |
-| `VIENEU_REPO` | `pnnbao-ump/VieNeu-TTS-v3-Turbo` | model path or HF repo |
-| `SERVED_MODEL_NAME` | repo basename | name in `/v1/models` |
-| `DEVICE` | auto | `cuda`, `cpu`, or auto-detect |
-| `VIENEU_PRECISION` | `fp32` | `fp32` (GPU) or `int8` (CPU) |
-| `PRELOAD` / `WARMUP` | true / true | load and warm the model before the port opens; `PRELOAD=false` serves model-free routes only |
-| `COLD_START_BUDGET_SECONDS` | 120 | warn when load+warmup exceeds it |
-| `VIENEU_WATERMARK` | false | pass `apply_watermark` to the SDK |
-| `DECODE_RETRIES` | 2 | transient decode retries |
-| `BREAKER_FAILURES` / `BREAKER_COOLDOWN` | 5 / 30 s | circuit breaker |
-| `STREAM_KEEPALIVE_SECONDS` | 15 | SSE/WS idle keepalive |
-| `LOOP_STALL_THRESHOLD` | 0.5 s | event-loop stall warning |
-| `LOG_JSON` | false | one JSON object per log line |
-| `TRAIN_DATA_DIR` | `data/train` | training job storage |
-| `TRAIN_CLIP_MAX_BYTES` / `TRAIN_TOTAL_MAX_BYTES` | 25 MiB / 200 MiB | upload limits |
-| `CORS_ORIGINS` | off | comma-separated allowed origins |
+
+Optional operational:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `SERVED_MODEL_NAME` (alias `MODEL_NAME`) | repo basename | name in `/v1/models` |
+| `HOST` / `PORT` | `0.0.0.0` / `8880` | bind address |
+| `DEVICE` | auto | `cuda`, `mps`, `cpu`, or auto-detect |
+| `HF_HOME` | hub default | cache dir; `huggingface_hub` reads it directly |
+| `LOG_LEVEL` | `info` | logging level |
+
+Resource protection, auto-tuned from hardware, override only when needed:
+
+| Variable | Auto value | Meaning |
+|---|---|---|
+| `MAX_QUEUE` | 256 / 128 / 64 by RAM | admission cap (running + waiting); over it `503` + `Retry-After` |
+| `MAX_WS_SESSIONS` | 64 / 32 / 16 by RAM | concurrent WebSocket sessions |
+| `MAX_UPLOAD_MB` | 25 | per-clip training upload cap (batch may use 8x) |
+| `TORCH_COMPILE` | on for Linux CUDA | `torch.compile` the backbone (SDK `VIENEU_COMPILE`) |
+| `SHUTDOWN_DRAIN_SECONDS` | 60 | drain in-flight requests on shutdown |
+
+Nothing else is configurable: precision follows `DEVICE` (`int8` on CPU,
+`fp32` elsewhere), the chunk target adapts at runtime, and the rest is
+announced read-only by `GET /v1/config`.
 
 ## Docker
 
@@ -82,7 +92,7 @@ and then dropped; back it up too until that has happened.
 
 Rules for replica-safe deployment:
 
-1. Mount the same volume at the same path on all replicas (`TRAIN_DATA_DIR`
+1. Mount the same volume at the same path on all replicas (the training data dir
    and `VIENEU_DB` must not diverge).
 2. Run training on one replica at a time in practice: the queue is per
    replica, so two replicas can both accept a job. Keep `TRAIN_MAX_QUEUE`
@@ -98,7 +108,7 @@ Rules for replica-safe deployment:
 
 - `/health` — process alive, model load state.
 - `/ready` — `503` until loaded **and** warm; use it as the replica gate. With
-  `PRELOAD=true` it is true from the first request, because the load finishes
+  the synchronous preload it is true from the first request, because the load finishes
   before the port opens.
 - `/v1/models` — GPUStack health check; `200` once the synchronous startup
   load and warmup finished.

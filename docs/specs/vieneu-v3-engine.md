@@ -46,10 +46,11 @@ Goals:
 - Voice registry with three kinds: `preset`, `cloned`, `trained`; hot reload.
 - Training service: upload dataset, prepare, LoRA train, merge, register,
   with job states, bounded queue, cancel, and a WER gate.
-- OpenAI-compatible API unchanged for synthesis; new `/v1/voices/train*`
-  routes; `stream_format` accepts `sse` and `audio`.
+- OpenAI-compatible API for synthesis (standard fields only); new
+  `/v1/voices/train*` routes; `stream_format` accepts `sse` and `audio`.
 - Mixed Vietnamese-English code-switching preserved end to end.
-- Dynamic runtime config via `GET/PATCH /v1/config`; `.env` complexity removed.
+- Config exchanged automatically: WebSocket `session.update`/`session.updated`
+  plus a read-only `GET /v1/config` announcement; `.env` complexity removed.
 - Three delivery transports: SSE, plain HTTP binary, WebSocket.
 - GPU and CPU Docker images: CPU serves presets + clones, trained voices are
   listed but refused with `503` on CPU.
@@ -134,7 +135,7 @@ or `failed` with a `reason` (`dataset_invalid`, `oom`, `wer_gate`, `disk_full`,
      `data/voices/<job_id>/voices.json` and appends the registry entry.
   5. `wer_gate`: `scripts/wer.py` on 10 held-out sentences of the job's test
      split; WER > 0.30 → `failed` reason `wer_gate`, voice not registered.
-- Storage: `TRAIN_DATA_DIR` (default `data/train/<job_id>/`) holds
+- Storage: the training data dir (default `data/train/<job_id>/`) holds
   `raw_audio/`, `metadata.csv`, `train.parquet`, `output/`, `test/`.
 - Metrics: `vieNeu_train_jobs_total{state}`, `vieNeu_train_seconds`,
   `vieNeu_train_queue`.
@@ -158,28 +159,32 @@ or `failed` with a `reason` (`dataset_invalid`, `oom`, `wer_gate`, `disk_full`,
 ### 4.6 OpenAI compatibility & transports
 
 - `POST /v1/audio/speech` params: `model`, `input`, `voice`, `speed`,
-  `response_format`, `stream`, `stream_format` (`sse` | `audio`, default
-  `audio`).
-- SSE emits `speech.audio.delta` (base64 PCM), `speech.audio.done`, then
-  `data: [DONE]`, with `X-Accel-Buffering: no`.
+  `response_format`, `instructions` (accepted, ignored), plus the server
+  extensions `stream`, `stream_format` (`sse` | `audio`, default `audio`)
+  and `reference_audio`.
+- SSE emits `response.output_audio.delta` (base64 PCM),
+  `response.output_audio.done`, then `data: [DONE]`, with
+  `X-Accel-Buffering: no`.
 - `audio` returns a chunked binary body; non-stream returns the full body.
-- WebSocket `GET /v1/audio/speech/ws` keeps barge-in `cancel` and one
-  persistent streaming ffmpeg encoder per session for lossy codecs.
+- WebSocket `GET /v1/audio/speech/ws` exchanges config automatically
+  (`session.created` / `session.update` / `session.updated`), keeps barge-in
+  `response.cancel` and one persistent streaming ffmpeg encoder per session
+  for lossy codecs.
 - All three transports carry VieNeu 48 kHz and every `response_format`
   including `opus`.
 
-### 4.7 Dynamic config
+### 4.7 Config: announcement + adaptive
 
-- Defaults live in `app/config.py`; `.env` complexity removed (delete
-  `.env.example`; env keeps only pre-start overrides: ports, `API_KEY`,
-  `TRAIN_DATA_DIR`).
-- `GET /v1/config` and `PATCH /v1/config` (admin-auth when `API_KEY` set)
-  change tunables at runtime without restart: `CHUNK_TARGET_PHONEMES`,
-  `MAX_CONCURRENCY`, `MAX_INFLIGHT_REQUESTS`, `TRAIN_MAX_QUEUE`,
-  `TRAIN_MAX_CONCURRENCY`, `TRAIN_WER_MAX`, default voice, speed clamp,
-  `VIENEU_PRECISION`, `VIENEU_REPO`.
-- PATCH applies under the same lock as the registry hot reload and takes
-  effect on the next request.
+- Defaults live in `app/config.py`; `.env` complexity removed (env keeps only
+  the template: `MODEL_PATH`, `HF_TOKEN`, `API_KEY`, `SERVED_MODEL_NAME`,
+  `HOST`, `PORT`, `DEVICE`, `HF_HOME`, `LOG_LEVEL`, plus the auto-tuned caps).
+- `GET /v1/config` (admin-auth when `API_KEY` set) announces the state
+  read-only: sample rate, formats, speed range, voice count, scheduler caps,
+  and the live adaptive state. There is no `PATCH`.
+- The chunk target is owned by `AdaptiveController` (`app/adaptive.py`): it
+  shrinks toward 100 runes under queue pressure or a slow TTFA and grows
+  toward 510 when idle and fast. The fixed constant `CHUNK_TARGET_PHONEMES`
+  (200) sets only the startup value.
 
 ### 4.8 GPUStack compatibility
 
@@ -194,7 +199,7 @@ Contract from `docs/research/gpustack-tts-compat.md`:
 - `GET /health` and `GET /ready` exist; the manifest sets
   `health_check_path: /v1/models`.
 - `run_command`: `uvicorn app.server:app --host 0.0.0.0 --port {{port}}`;
-  the mounted model at `{{model_path}}` feeds `VIENEU_REPO`.
+  the mounted model at `{{model_path}}` feeds `MODEL_PATH`.
 - `custom_framework: cuda` for the GPU image, `cpu` for the CPU image.
 - Generic Proxy: every `/v1/*` and `/v1/voices/train*` route works verbatim
   under `/model/proxy/<route>/...`; no prefix-dependent paths.
@@ -207,10 +212,11 @@ Contract from `docs/research/gpustack-tts-compat.md`:
   presets, clones, trained voices.
 - `Dockerfile.cpu`: `pip install vieneu==3.9.2` torch-free ONNX; serves
   presets and clones; trained voices listed, refused with `503`.
-- Env: `VIENEU_REPO` (default
-  `pnnbao-ump/VieNeu-TTS-v3-Turbo`), `VIENEU_PRECISION` (`fp32|int8`),
-  `TRAIN_DATA_DIR`, `TRAIN_MAX_QUEUE`, `TRAIN_MAX_CONCURRENCY`,
-  `TRAIN_WER_MAX` (default 0.30).
+- Env: the template only — `MODEL_PATH` (default
+  `pnnbao-ump/VieNeu-TTS-v3-Turbo`), `HF_TOKEN`, `API_KEY`,
+  `SERVED_MODEL_NAME`, `HOST`, `PORT`, `DEVICE`, `HF_HOME`, `LOG_LEVEL`, plus
+  the auto-tuned caps `MAX_QUEUE`, `MAX_WS_SESSIONS`, `MAX_UPLOAD_MB`,
+  `TORCH_COMPILE`, `SHUTDOWN_DRAIN_SECONDS`. Precision follows `DEVICE`.
 
 ### 4.10 Production hardening (VieNeu only)
 
@@ -220,8 +226,7 @@ Contract from `docs/research/gpustack-tts-compat.md`:
   rtf, state); tracing spans for synthesize and train; keep `/metrics`.
 - Retry up to 2 on transient decode failure; circuit breaker opens after N
   consecutive failures and sheds `503` + `Retry-After`; half-open probe.
-- Watermark opt-in `VIENEU_WATERMARK` (default off) passes
-  `apply_watermark` to the SDK; cloned/trained voices record consent (owner,
+- Watermark is fixed off; cloned/trained voices record consent (owner,
   date, source) in the registry; `GET /v1/voices` exposes it.
 - CI builds GPU and CPU images, runs ruff + pytest + a load test; release on
   tag.

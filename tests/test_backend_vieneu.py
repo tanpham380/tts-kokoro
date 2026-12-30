@@ -1,10 +1,12 @@
 """Tests for the VieNeu backend: phonemizer, decoder, splitting, fitting."""
 
 import numpy as np
+import pytest
 from fakes import FakeSDK
 
 from app.backends.vieneu import (
     SAMPLE_RATE,
+    SDK_CHUNK_CHARS,
     VieNeuDecoder,
     VieNeuPhonemizer,
     fit_text,
@@ -33,7 +35,8 @@ def test_phonemizer_passes_text_through_and_counts_runes():
 def test_decoder_passes_voice_speed_ref_and_disables_watermark():
     sdk = FakeSDK()
     decoder = VieNeuDecoder("repo", sdk=sdk)
-    audio = decoder.decode("Xin chào.", "Hải Đăng", 1.2, ref_audio="/tmp/ref.wav")
+    # speed 1.0 keeps the call in-process: the speed path shells out to ffmpeg.
+    audio = decoder.decode("Xin chào.", "Hải Đăng", 1.0, ref_audio="/tmp/ref.wav")
     kind, text, kwargs = sdk.calls[0]
     assert kind == "infer"
     assert text == "Xin chào."
@@ -43,10 +46,14 @@ def test_decoder_passes_voice_speed_ref_and_disables_watermark():
     assert "speed" not in kwargs
     assert kwargs["ref_audio"] == "/tmp/ref.wav"
     assert kwargs["apply_watermark"] is False
+    # The SDK re-splits grouped text at sentence boundaries and inserts its
+    # natural pauses below this budget; the temperature drives sampling.
+    assert kwargs["max_chars"] == SDK_CHUNK_CHARS
+    assert kwargs["temperature"] == 0.8
     assert audio.dtype == np.float32
 
     # The streaming call carries the same kwargs, also without speed.
-    list(decoder.decode_stream("Xin chào.", "Hải Đăng", 1.2, ref_audio="/tmp/ref.wav"))
+    list(decoder.decode_stream("Xin chào.", "Hải Đăng", 1.0, ref_audio="/tmp/ref.wav"))
     kind, text, kwargs = sdk.calls[1]
     assert kind == "infer_stream"
     assert kwargs["voice"] == "Hải Đăng"
@@ -55,31 +62,47 @@ def test_decoder_passes_voice_speed_ref_and_disables_watermark():
     assert kwargs["apply_watermark"] is False
 
 
+def test_decoder_forwards_temperature_to_the_sdk():
+    sdk = FakeSDK()
+    decoder = VieNeuDecoder("repo", sdk=sdk)
+    decoder.decode("X.", "Hải Đăng", 1.0, temperature=1.3)
+    assert sdk.calls[0][2]["temperature"] == 1.3
+    list(decoder.decode_stream("X.", "Hải Đăng", 1.0, temperature=0.5))
+    assert sdk.calls[1][2]["temperature"] == 0.5
+    decoder.decode_batch(["X.", "Y."], "Hải Đăng", 1.0, temperature=1.1)
+    assert sdk.calls[2][2]["temperature"] == 1.1
+
+
 def test_decoder_resamples_after_decode_and_leaves_speed_one_untouched():
-    class _RampSDK:
-        """Returns a known ramp so the resample is checkable by value."""
+    from app.audio import ffmpeg_available
+
+    if not ffmpeg_available():
+        pytest.skip("ffmpeg not on PATH")
+
+    class _ToneSDK:
+        """Returns a 440 Hz tone so the speed path is checkable by pitch."""
 
         def __init__(self) -> None:
             self.calls: list[dict] = []
 
         def infer(self, text: str, **kwargs) -> np.ndarray:
             self.calls.append(kwargs)
-            return np.arange(4800, dtype=np.float32) / 4800.0
+            t = np.arange(4800, dtype=np.float64) / 4800.0
+            return (0.5 * np.sin(2 * np.pi * 440 * t)).astype(np.float32)
 
-    sdk = _RampSDK()
+    sdk = _ToneSDK()
     decoder = VieNeuDecoder("repo", sdk=sdk)
 
     # speed == 1.0: the decoder's array comes back unchanged, byte for byte.
-    native = sdk.infer("", voice="v", apply_watermark=False, max_chars=1024)
+    native = sdk.infer("", voice="v", apply_watermark=False)
     assert np.array_equal(decoder.decode("X.", "v", 1.0), native)
 
-    # speed == 1.2: length scales by 1/1.2 and the pitch is untouched — the
-    # output is the linear interpolation of the input at 1.2x sample rate.
+    # speed == 1.2: length scales by 1/1.2 and the pitch stays at 440 Hz.
+    # Linear interpolation would have pushed it to 528 Hz.
     fast = decoder.decode("X.", "v", 1.2)
-    assert len(fast) == round(4800 / 1.2)
-    src = np.arange(len(fast), dtype=np.float64) * 1.2
-    expected = np.interp(src, np.arange(4800), native).astype(np.float32)
-    assert np.allclose(fast, expected, atol=1e-6)
+    assert len(fast) == pytest.approx(4800 / 1.2, rel=0.05)
+    spec = np.abs(np.fft.rfft(fast * np.hanning(fast.size)))
+    assert abs(np.argmax(spec) * 48000 / fast.size - 440) < 20
     assert "speed" not in sdk.calls[0]
 
 

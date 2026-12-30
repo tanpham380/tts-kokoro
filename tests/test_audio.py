@@ -17,10 +17,23 @@ from app.audio import (
     ffmpeg_available,
     iter_frames,
     pcm16le_to_float32,
+    resample_rate,
+    resample_time,
     stream_prefix,
     to_pcm16le,
     wav_streaming_header,
 )
+
+
+def _sine(freq: float, sr: int, seconds: float) -> np.ndarray:
+    t = np.arange(int(sr * seconds), dtype=np.float64) / sr
+    return (0.5 * np.sin(2 * np.pi * freq * t)).astype(np.float32)
+
+
+def _dominant_freq(samples: np.ndarray, sr: int) -> float:
+    windowed = samples * np.hanning(samples.size)
+    spec = np.abs(np.fft.rfft(windowed))
+    return float(np.argmax(spec) * sr / samples.size)
 
 
 def test_pcm16_clamps_never_wraps():
@@ -101,6 +114,38 @@ def test_base64_chunk_round_trips():
 def test_duration_seconds():
     assert duration_seconds(np.zeros(48000, dtype=np.float32), 48000) == 1.0
     assert duration_seconds(np.zeros(0, dtype=np.float32), 0) == 0.0
+
+
+def test_resample_time_keeps_pitch_and_scales_length():
+    if not ffmpeg_available():
+        pytest.skip("ffmpeg not on PATH")
+    sig = _sine(440, 48000, 1.0)
+    fast = resample_time(sig, 1.5)
+    assert len(fast) == pytest.approx(48000 / 1.5, rel=0.05)
+    # Linear interpolation would have dragged the pitch to 660 Hz; atempo
+    # keeps it at 440 Hz.
+    assert _dominant_freq(fast, 48000) == pytest.approx(440, abs=15)
+    slow = resample_time(sig, 0.5)
+    assert len(slow) == pytest.approx(96000, rel=0.05)
+    assert _dominant_freq(slow, 48000) == pytest.approx(440, abs=15)
+    # speed == 1.0 is the native path: byte-exact.
+    assert np.array_equal(resample_time(sig, 1.0), sig)
+
+
+def test_resample_rate_low_passes_before_downsampling():
+    # A 16 kHz tone lives above the 8 kHz Nyquist band: a proper resampler
+    # removes it, linear interpolation would alias it back into the band.
+    tone = _sine(16000, 48000, 0.5)
+    out = resample_rate(tone, 48000, 8000)
+    assert len(out) == pytest.approx(4000, rel=0.02)
+    residual = np.abs(np.fft.rfft(out)).max() / np.abs(np.fft.rfft(tone)).max()
+    assert residual < 0.05
+    # In-band content survives the conversion.
+    voice = _sine(1000, 48000, 0.5)
+    out2 = resample_rate(voice, 48000, 8000)
+    assert _dominant_freq(out2, 8000) == pytest.approx(1000, abs=20)
+    # Same rate is the native path: byte-exact.
+    assert np.array_equal(resample_rate(tone, 48000, 48000), tone)
 
 
 def test_ffmpeg_stream_encoder_keeps_one_encoder_alive():

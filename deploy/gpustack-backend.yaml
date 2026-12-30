@@ -21,11 +21,9 @@ description: >-
   (sea-g2p G2P, zero regex preprocessing) with batch HTTP, SSE, raw audio
   stream, bidirectional WebSocket barge-in, and GPU LoRA training.
 default_env:
-  PRELOAD: "true"
   HF_HOME: /cache/huggingface
-  TRAIN_DATA_DIR: /cache/train
   LOG_LEVEL: info
-  VIENEU_REPO: "{{model_path}}"
+  MODEL_PATH: "{{model_path}}"
   SERVED_MODEL_NAME: "{{model_name}}"
 version_configs:
   "1.0.2.10":
@@ -40,7 +38,6 @@ version_configs:
     custom_framework: cpu
     env:
       DEVICE: cpu
-      VIENEU_PRECISION: int8
     run_command: >-
       uvicorn app.server:app --host 0.0.0.0 --port {{port}} --log-level info
   "1.0.2.9":
@@ -55,7 +52,6 @@ version_configs:
     custom_framework: cpu
     env:
       DEVICE: cpu
-      VIENEU_PRECISION: int8
     run_command: >-
       uvicorn app.server:app --host 0.0.0.0 --port {{port}} --log-level info
   "1.0.2.8":
@@ -70,7 +66,6 @@ version_configs:
     custom_framework: cpu
     env:
       DEVICE: cpu
-      VIENEU_PRECISION: int8
     run_command: >-
       uvicorn app.server:app --host 0.0.0.0 --port {{port}} --log-level info
   "2.0.0":
@@ -85,6 +80,5 @@ version_configs:
     custom_framework: cpu
     env:
       DEVICE: cpu
-      VIENEU_PRECISION: int8
     run_command: >-
       uvicorn app.server:app --host 0.0.0.0 --port {{port}} --log-level info

@@ -56,7 +56,7 @@ def make_engine(tmp_path, **overrides):
 
 def test_first_sentence_decodes_alone_and_later_sentences_group(tmp_path):
     engine, decoder = make_engine(tmp_path)
-    engine.runtime.chunk_target_phonemes = 20
+    engine._adaptive.target = 20
     engine.synthesize("Mot hai ba. Bon nam sau. Tam bon nam.")
     texts = [call[0] for call in decoder.calls]
     # First sentence alone (fast TTFA); the two 12-rune sentences exceed a
@@ -66,7 +66,7 @@ def test_first_sentence_decodes_alone_and_later_sentences_group(tmp_path):
 
 def test_grouping_target_merges_later_sentences(tmp_path):
     engine, decoder = make_engine(tmp_path)
-    engine.runtime.chunk_target_phonemes = 30
+    engine._adaptive.target = 30
     engine.synthesize("Mot hai ba. Bon nam sau. Tam bon nam.")
     texts = [call[0] for call in decoder.calls]
     assert texts == ["Mot hai ba.", "Bon nam sau. Tam bon nam."]
@@ -74,7 +74,7 @@ def test_grouping_target_merges_later_sentences(tmp_path):
 
 def test_group_over_510_runes_splits_at_clause_breaks(tmp_path):
     engine, decoder = make_engine(tmp_path)
-    engine.runtime.chunk_target_phonemes = 510
+    engine._adaptive.target = 510
     engine.synthesize("cây, " * 300)
     texts = [call[0] for call in decoder.calls]
     assert len(texts) > 1
@@ -139,8 +139,7 @@ def test_trained_voice_on_cpu_is_503_with_retry_after(tmp_path):
 
 def test_backpressure_sheds_with_503_when_queue_full(tmp_path):
     engine, decoder = make_engine(tmp_path)
-    engine.runtime.max_concurrency = 1
-    engine.runtime.max_inflight_requests = 2
+    engine.runtime.max_queue = 2
     decoder.gate = threading.Event()
 
     holder = threading.Thread(target=engine.synthesize, args=("A.",), daemon=True)
@@ -164,8 +163,7 @@ def test_backpressure_sheds_with_503_when_queue_full(tmp_path):
 
 def test_queued_request_waits_for_a_slot_without_timeout(tmp_path):
     engine, decoder = make_engine(tmp_path)
-    engine.runtime.max_concurrency = 1
-    engine.runtime.max_inflight_requests = 2
+    engine.runtime.max_queue = 2
     decoder.gate = threading.Event()
 
     errors: list[APIError] = []
@@ -196,7 +194,7 @@ def test_contention_shrinks_the_long_chunk_cap(tmp_path):
     engine._active = 1
     engine._queued = 1
     text = "x" * 600 + " Câu ngắn."
-    list(engine._chunks_for(decoder, "Hải Đăng", text, 1.0, "vi", None, False))
+    list(engine._chunks_for(decoder, "Hải Đăng", text, 1.0, None, False))
     parts = [len(part) for part, *_ in decoder.calls]
     assert max(parts) <= 255
 
@@ -206,18 +204,31 @@ def test_lonely_job_keeps_the_full_chunk_cap(tmp_path):
     engine._active = 1
     engine._queued = 0
     text = "x" * 600 + " Câu ngắn."
-    list(engine._chunks_for(decoder, "Hải Đăng", text, 1.0, "vi", None, False))
+    list(engine._chunks_for(decoder, "Hải Đăng", text, 1.0, None, False))
     parts = [len(part) for part, *_ in decoder.calls]
     assert 255 < max(parts) <= 510
 
 
-def test_deep_queue_shrinks_the_group_target(tmp_path):
+def test_idle_request_grows_the_adaptive_target(tmp_path):
+    """The grow branch needs queued == 0: a lone idle request must grow it."""
+    engine, _decoder = make_engine(tmp_path)
+    before = engine._adaptive.target
+    engine.synthesize("Xin chào.", voice="Hải Đăng")
+    assert engine._adaptive.snapshot()["last_action"] == "grow"
+    assert engine._adaptive.target > before
+
+
+def test_adaptive_target_controls_the_group_size(tmp_path):
+    """The controller's target is the grouping budget; a small one splits."""
     engine, decoder = make_engine(tmp_path)
-    engine._queued = 16
+    engine._adaptive.target = 100
     text = " ".join(f"Câu số {i}." for i in range(40))
-    list(engine._chunks_for(decoder, "Hải Đăng", text, 1.0, "vi", None, False))
+    list(engine._chunks_for(decoder, "Hải Đăng", text, 1.0, None, False))
     sizes = [len(part) for part, *_ in decoder.calls]
-    assert max(sizes) <= 100
+    # The first sentence decodes alone; later groups accumulate to the target
+    # plus the join spaces and the sentence that tipped it over.
+    assert sizes[0] == 9
+    assert max(sizes) <= 110
     assert len(sizes) > 1
 
 
@@ -231,12 +242,11 @@ def test_draining_refuses_new_work(tmp_path):
     assert exc_info.value.retry_after == 5.0
 
 
-def test_speed_is_clamped_to_runtime_bounds(tmp_path):
+def test_speed_is_clamped_to_the_openai_bounds(tmp_path):
     engine, decoder = make_engine(tmp_path)
-    engine.runtime.speed_max = 2.0
     engine.synthesize("A.", speed=5.0)
     engine.synthesize("B.", speed=0.01)
-    assert decoder.calls[0][2] == 2.0
+    assert decoder.calls[0][2] == 4.0
     assert decoder.calls[1][2] == 0.25
 
 

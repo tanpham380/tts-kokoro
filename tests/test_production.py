@@ -59,12 +59,27 @@ def test_route_table_is_complete():
 
 def test_cli_parser_maps_gpustack_flags():
     args = app.cli.build_parser().parse_args(
-        ["--model-path", "/models/x", "--port", "9", "--no-preload", "--device", "cpu"]
+        [
+            "--model-path",
+            "/models/x",
+            "--port",
+            "9",
+            "--device",
+            "cpu",
+            "--served-model-name",
+            "my-tts",
+            "--api-key",
+            "k",
+            "--log-level",
+            "debug",
+        ]
     )
     assert args.model_path == "/models/x"
     assert args.port == 9
-    assert args.preload is False
     assert args.device == "cpu"
+    assert args.served_model_name == "my-tts"
+    assert args.api_key == "k"
+    assert args.log_level == "debug"
 
 
 def test_finetune_dir_env_must_exist(monkeypatch):
@@ -133,4 +148,4 @@ def test_deploy_manifests_use_the_uvicorn_run_command():
         assert "health_check_path: /v1/models" in text
         assert "custom_framework: cuda" in text
         assert "custom_framework: cpu" in text
-        assert "VIENEU_REPO" in text
+        assert "MODEL_PATH" in text

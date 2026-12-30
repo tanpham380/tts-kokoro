@@ -29,7 +29,7 @@ Read-only review of changes to the serving layer. Report concrete findings with 
 
 ## 4. Backpressure & cancellation
 
-- Are `MAX_INFLIGHT_REQUESTS`, `TRAIN_MAX_QUEUE`, and LRU cache (entries + bytes) all bounded?
+- Are `MAX_QUEUE`, `TRAIN_MAX_QUEUE`, and LRU cache (entries + bytes) all bounded?
 - Does saturation return `503` with `Retry-After` set **before** sending status?
 - Does disconnect or WebSocket `cancel` (barge-in) abort queued chunks and reap any active `ffmpeg`/train subprocess immediately?
 - On CPU deployments, are `trained` voices refused with `503` + `Retry-After`?
@@ -44,4 +44,4 @@ Read-only review of changes to the serving layer. Report concrete findings with 
 ## 6. Cache key & sample rate safety
 
 - Does the batch cache key include `text`, `voice`, `speed`, `format`, and `sample_rate` (`48000`)?
-- Does hot reload of `data/voices.json` and `PATCH /v1/config` swap under a lock so in-flight jobs stay consistent?
+- Does hot reload of `data/voices.json` and the read-only `GET /v1/config` announcement stay consistent with in-flight jobs?

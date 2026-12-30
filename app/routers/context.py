@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from ..config import RuntimeConfig, Settings
+from ..config import SPEED_MAX, SPEED_MIN, RuntimeConfig, Settings
 from ..engine import TTSEngine
 from ..schemas import APIError
 from ..train import TrainingService
@@ -57,17 +57,16 @@ def check_auth(request: Any, settings: Settings) -> None:
         )
 
 
-def pace(speed: float, runtime: RuntimeConfig) -> float:
-    """The engine's speed clamp, computed here so cache keys match."""
-    return min(max(speed, 0.25), runtime.speed_max)
+def pace(speed: float) -> float:
+    """The engine's speed clamp, computed here so cache keys match.
+
+    OpenAI-standard bounds: ``speed`` lives in ``0.25..4.0``.
+    """
+    return min(max(speed, SPEED_MIN), SPEED_MAX)
 
 
 def check_model(requested: str | None, settings: Settings) -> None:
-    """Accept the served name, the model path, its basename and tts-1 aliases.
-
-    The GPUStack route name (``ROUTE_NAME`` env) is accepted too, because the
-    Generic Proxy may forward a request whose ``model`` is the route name.
-    """
+    """Accept the served name, the model path, its basename and tts-1 aliases."""
     if requested is None or not requested.strip():
         return
     name = requested.strip()

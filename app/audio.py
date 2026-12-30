@@ -73,24 +73,79 @@ def to_pcm16le(samples: np.ndarray) -> bytes:
     return ints.tobytes()
 
 
-def resample_time(samples: np.ndarray, speed: float) -> np.ndarray:
-    """Time-domain resample that keeps pitch. ``speed > 1`` is faster/shorter.
+def resample_time(
+    samples: np.ndarray, speed: float, sample_rate: int = 48000
+) -> np.ndarray:
+    """Change duration without moving the pitch, via ``ffmpeg -af atempo``.
 
-    Linear interpolation over the sample index: output length is
-    ``round(len / speed)``, so the duration scales by ``1/speed`` while the
-    waveform (and therefore the pitch) is untouched. This is the opt-in
-    speed path recorded in ``docs/rules/native-output.md``; ``speed == 1.0``
-    returns the input unchanged and the native output stays byte-exact.
+    Linear interpolation over the sample index scales the duration but drags
+    the pitch with it (speed 1.5 turns a voice into a chipmunk). ``atempo``
+    is a phase-based time stretch that keeps the pitch. ``speed == 1.0``
+    returns the input unchanged, so the native output stays byte-exact.
+    ``atempo`` accepts 0.5..100 per instance, so slower speeds chain filters.
+    This is the opt-in speed path recorded in ``docs/rules/native-output.md``.
     """
     if speed == 1.0 or samples.size == 0:
         return samples
-    new_len = max(1, round(samples.size / speed))
-    src = np.arange(new_len, dtype=np.float64) * speed
-    idx = np.floor(src).astype(np.int64)
-    frac = (src - idx).astype(np.float32)
-    idx_next = np.minimum(idx + 1, samples.size - 1)
-    out = samples[idx] * (1.0 - frac) + samples[idx_next] * frac
-    return out.astype(np.float32)
+    filters: list[str] = []
+    remaining = speed
+    while remaining < 0.5:
+        filters.append("atempo=0.5")
+        remaining /= 0.5
+    filters.append(f"atempo={remaining:g}")
+    proc = subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-f",
+            "f32le",
+            "-ar",
+            str(sample_rate),
+            "-ac",
+            "1",
+            "-i",
+            "pipe:0",
+            "-af",
+            ",".join(filters),
+            "-f",
+            "f32le",
+            "-ar",
+            str(sample_rate),
+            "-ac",
+            "1",
+            "pipe:1",
+        ],
+        input=samples.astype("<f4").tobytes(),
+        capture_output=True,
+        timeout=600.0,
+        check=False,
+    )
+    if proc.returncode != 0:
+        detail = proc.stderr.decode("utf-8", "replace").strip()
+        raise AudioError(f"ffmpeg atempo failed: {detail}")
+    return np.ascontiguousarray(
+        np.frombuffer(proc.stdout, dtype="<f4"), dtype=np.float32
+    )
+
+
+def resample_rate(samples: np.ndarray, src_rate: int, dst_rate: int) -> np.ndarray:
+    """Convert the sample rate with soxr's anti-aliased resampler.
+
+    This is the opt-in telephony path (48 kHz native down to 16/8 kHz for
+    phone systems) recorded in ``docs/rules/native-output.md``. ``dst_rate``
+    equal to ``src_rate`` returns the input unchanged, so the native output
+    stays byte-exact. Linear interpolation over the index aliases on the way
+    down (a 6x drop turns fricatives into metal); soxr low-passes first.
+    """
+    if dst_rate == src_rate or samples.size == 0:
+        return samples
+    import soxr
+
+    out = soxr.resample(
+        samples.astype(np.float32), src_rate, dst_rate, quality="soxr_hq"
+    )
+    return np.ascontiguousarray(out, dtype=np.float32)
 
 
 def pcm16le_to_float32(data: bytes) -> np.ndarray:
@@ -250,7 +305,7 @@ def duration_seconds(samples: np.ndarray, sample_rate: int) -> float:
 
 
 def base64_chunk(data: bytes) -> str:
-    """Base64 for an SSE ``speech.audio.delta`` payload."""
+    """Base64 for an SSE ``response.output_audio.delta`` payload."""
     return base64.b64encode(data).decode("ascii")
 
 

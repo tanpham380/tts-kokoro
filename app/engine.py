@@ -9,16 +9,17 @@ frontend). The decoder's 48 kHz samples reach clients by plain concatenation
 
 Chunk grouping is the performance lever: the first sentence decodes alone so
 first-audio latency stays at one decoder launch, later sentences accumulate
-until adding the next would exceed ``CHUNK_TARGET_PHONEMES`` (200, runtime
-tunable), and a group over the rune limit splits recursively at clause breaks.
-The limit is contention-aware: one job alone gets the full 510 runes, under
-contention a fair share of them, and a queue deeper than 16 shrinks the group
-target to 100 so more jobs interleave. The viNeu backend decodes each group
-with one ``infer`` (the SDK auto-batches its internal chunks) or
-``infer_stream`` for streaming jobs.
+until adding the next would exceed the adaptive chunk target, and a group
+over the rune limit splits recursively at clause breaks. The target is owned
+by :class:`~app.adaptive.AdaptiveController`: it shrinks under queue pressure
+or a slow TTFA and grows when the server is idle, so no manual knob moves
+it. The rune limit stays contention-aware: one job alone gets the full 510
+runes, under contention a group only gets a fair share of them. The viNeu
+backend decodes each group with one ``infer`` (the SDK auto-batches its
+internal chunks) or ``infer_stream`` for streaming jobs.
 
 Backpressure: one admission cap over running plus waiting requests
-(``MAX_INFLIGHT_REQUESTS``), bounded train queue, bounded LRU cache. Over cap
+(``MAX_QUEUE``), bounded train queue, bounded LRU cache. Over cap
 the engine sheds with ``503`` + ``Retry-After`` instead of slowing down.
 
 Nothing here imports torch or the vieneu SDK at module level: tests inject a
@@ -28,6 +29,7 @@ fake :class:`~app.protocols.Decoder` and phonemizer and run on a bare laptop.
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import time
 import unicodedata
@@ -39,6 +41,7 @@ from typing import Any
 
 import numpy as np
 
+from .adaptive import AdaptiveController
 from .audio import concat
 from .backends.vieneu import (
     SAMPLE_RATE,
@@ -48,7 +51,13 @@ from .backends.vieneu import (
     split_sentences,
 )
 from .cache import AudioCache, CacheKey
-from .config import REQUIRES_RELOAD, RuntimeConfig, Settings
+from .config import (
+    DEFAULT_TEMPERATURE,
+    SPEED_MAX,
+    SPEED_MIN,
+    RuntimeConfig,
+    Settings,
+)
 from .microbatch import MicroBatcher
 from .protocols import Decoder, Phonemizer
 from .schemas import APIError
@@ -167,8 +176,9 @@ class TrainedDecoderPool:
     using is pinned by a refcount and never evicted mid-request; when every
     entry is pinned the pool grows past the cap until one is released.
 
-    ``max_decoders`` is hot-swappable via ``PATCH /v1/config``: lowering it
-    evicts on the next get; raising it only affects future builds.
+    ``max_decoders`` is set at startup from ``TRAINED_POOL_MAX``: lowering
+    the env value and restarting evicts on the next get; raising it only
+    affects future builds.
     """
 
     def __init__(
@@ -259,6 +269,9 @@ class TTSEngine:
 
         self._decoder_factory = decoder_factory or _default_decoder_factory
         self._decoder: Decoder | None = None
+        #: The adaptive chunk-target controller: owns the grouping budget and
+        #: moves it with observed load. Nothing else writes ``target``.
+        self._adaptive = AdaptiveController(settings.chunk_target_phonemes)
         self._trained_pool = TrainedDecoderPool(
             self.runtime.trained_pool_max,
             self._decoder_factory,
@@ -286,9 +299,10 @@ class TTSEngine:
         self._loop_stall = 0.0
 
         # A condition gate, not a semaphore: the inflight cap and the decode
-        # concurrency are runtime tunables, and a semaphore cannot be resized.
-        # One cap guards the gate: active + queued over max_inflight_requests
-        # sheds with 503; under it a request waits in the queue for a slot.
+        # concurrency are startup-configured and read per request, and a
+        # semaphore cannot be resized.
+        # One cap guards the gate: active + queued over max_queue sheds with
+        # 503; under it a request waits in the queue for a slot.
         self._gate = threading.Condition(threading.Lock())
         self._active = 0
         self._queued = 0
@@ -335,39 +349,13 @@ class TTSEngine:
         """The stall monitor reports each event-loop stall here."""
         self._loop_stall = seconds
 
+    def adaptive_snapshot(self) -> dict[str, Any]:
+        """The live adaptive state, for config announcements and metrics."""
+        return self._adaptive.snapshot()
+
     def begin_shutdown(self) -> None:
         """Stop accepting new work. In-flight requests are left to finish."""
         self._draining = True
-
-    def apply_config(self, updates: dict[str, Any]) -> None:
-        """React to a ``PATCH /v1/config`` after ``runtime.apply`` mutated it.
-
-        ``trained_pool_max`` is hot-swappable: the pool cap changes now and
-        applies to the next build. ``model_path`` and ``precision`` need a
-        decoder reload: the base model is dropped and rebuilt in the
-        background, so ``/ready`` goes back to 503 until it is warm again.
-        """
-        if "trained_pool_max" in updates:
-            self._trained_pool.max_decoders = max(1, self.runtime.trained_pool_max)
-        if set(updates) & set(REQUIRES_RELOAD):
-            self.reload_decoder()
-
-    def reload_decoder(self) -> None:
-        """Drop the base decoder and rebuild it (and re-warm) in place."""
-        with self._load_lock:
-            if self._decoder is not None:
-                try:
-                    self._decoder.close()
-                except Exception:  # pragma: no cover - a dead decoder still drops
-                    logger.debug(
-                        "closing old decoder during reload failed", exc_info=True
-                    )
-            self._decoder = None
-            self._loaded_at = None
-            self._warm = False
-            self._warmup_seconds = None
-        logger.info("decoder reload requested; rebuilding the base model")
-        self.load()
 
     # -- loading -------------------------------------------------------------
 
@@ -387,6 +375,10 @@ class TTSEngine:
             self._is_loading = True
             started = time.perf_counter()
             try:
+                # The SDK reads VIENEU_COMPILE itself (Linux only); the
+                # auto-tuned TORCH_COMPILE setting flips it on for CUDA boxes.
+                if self.settings.torch_compile:
+                    os.environ["VIENEU_COMPILE"] = "1"
                 self._device = _detect_device(self.settings.device)
                 logger.info(
                     "loading VieNeu-TTS v3 Turbo from %s on %s",
@@ -481,7 +473,6 @@ class TTSEngine:
                             self.default_voice,
                             "Xin chào.",
                             1.0,
-                            "vi",
                             None,
                             False,
                         )
@@ -579,8 +570,8 @@ class TTSEngine:
         *,
         voice: str | None = None,
         speed: float | None = None,
-        language: str | None = "vi",
         reference_audio: str | None = None,
+        temperature: float | None = None,
     ) -> np.ndarray:
         """Synthesize ``text`` into one float32 mono array at 48 kHz."""
         return concat(
@@ -589,8 +580,8 @@ class TTSEngine:
                     text,
                     voice=voice,
                     speed=speed,
-                    language=language,
                     reference_audio=reference_audio,
+                    temperature=temperature,
                     streaming=False,
                 )
             )
@@ -602,8 +593,8 @@ class TTSEngine:
         *,
         voice: str | None = None,
         speed: float | None = None,
-        language: str | None = "vi",
         reference_audio: str | None = None,
+        temperature: float | None = None,
         streaming: bool = False,
     ) -> Iterator[np.ndarray]:
         """Yield the model's audio chunk by chunk, joined as they come.
@@ -619,9 +610,10 @@ class TTSEngine:
         decoder = self._decoder_for(entry)
 
         pace = float(speed if speed is not None else self.settings.speed)
-        pace = min(max(pace, 0.25), self.runtime.speed_max)
+        pace = min(max(pace, SPEED_MIN), SPEED_MAX)
+        temp = float(temperature if temperature is not None else DEFAULT_TEMPERATURE)
 
-        self._acquire()
+        queued = self._acquire()
         started = time.perf_counter()
         produced = 0
         failed = True
@@ -631,18 +623,20 @@ class TTSEngine:
         timeout = self.settings.synthesis_timeout
         deadline = started + timeout if timeout and timeout > 0 else None
         first_chunk = True
+        ttfa = 0.0
         try:
             for chunk in self._chunks_for(
                 decoder,
                 entry.id,
                 text,
                 pace,
-                language or "vi",
                 reference_audio,
                 streaming,
+                temp,
             ):
                 if first_chunk:
-                    self._ttfa.append(time.perf_counter() - started)
+                    ttfa = time.perf_counter() - started
+                    self._ttfa.append(ttfa)
                     first_chunk = False
                 if deadline is not None and time.perf_counter() > deadline:
                     raise APIError(
@@ -658,8 +652,15 @@ class TTSEngine:
                 yield chunk
             failed = False
         finally:
-            self._release(produced, time.perf_counter() - started, failed=failed)
+            elapsed = time.perf_counter() - started
+            self._release(produced, elapsed, failed=failed)
             self._release_decoder(entry)
+            if not failed and ttfa > 0:
+                # Feed the adaptive controller: this request's TTFA, decode
+                # time, audio duration and the queue depth it waited behind.
+                self._adaptive.observe(
+                    ttfa, elapsed, produced / float(self.sample_rate), queued
+                )
 
     def _chunks_for(
         self,
@@ -667,25 +668,23 @@ class TTSEngine:
         voice: str,
         text: str,
         speed: float,
-        language: str,
         reference_audio: str | None,
         streaming: bool,
+        temperature: float = DEFAULT_TEMPERATURE,
     ) -> Iterator[np.ndarray]:
         """Unicode-normalize, split, group and decode one request's text."""
         # Leave Vietnamese/English normalization and phonemization to sea-g2p
         # inside the VieNeu SDK so no regex double-normalization happens.
         clean_text = unicodedata.normalize("NFC", text).strip()
 
-        target = self.runtime.chunk_target_phonemes
+        # The adaptive controller owns the grouping budget; it shrinks under
+        # queue pressure or a slow TTFA and grows when the server is idle.
+        target = self._adaptive.target
         active, queued = self._gate_counts()
-        # vLLM-style budget feedback: a deep queue shrinks the group target so
-        # more jobs interleave and waits stay short. The engine never grows the
-        # target on its own: chunk_target_phonemes stays the explicit knob.
-        if queued >= 16:
-            target = min(target, 100)
         # Contention-aware long-chunk cap: one job alone may use the whole 510
         # runes; under contention a group only gets a fair share of it, so a
-        # long chunk cannot hold the slot for its whole decode.
+        # long chunk cannot hold the slot for its whole decode. This is the
+        # fair-share floor, not the adaptive target.
         inflight = active + queued
         limit = MAX_PHONEMES if inflight <= 1 else max(100, MAX_PHONEMES // inflight)
         pending: list[str] = []
@@ -697,20 +696,41 @@ class TTSEngine:
                 # The first sentence decodes alone: first-audio latency stays
                 # at one decoder launch.
                 yield from self._decode_group(
-                    decoder, voice, [sentence], speed, reference_audio, streaming, limit
+                    decoder,
+                    voice,
+                    [sentence],
+                    speed,
+                    reference_audio,
+                    streaming,
+                    limit,
+                    temperature,
                 )
                 first = False
                 continue
             if pending and pending_runes + count > target:
                 yield from self._decode_group(
-                    decoder, voice, pending, speed, reference_audio, streaming, limit
+                    decoder,
+                    voice,
+                    pending,
+                    speed,
+                    reference_audio,
+                    streaming,
+                    limit,
+                    temperature,
                 )
                 pending, pending_runes = [], 0
             pending.append(sentence)
             pending_runes += count
         if pending:
             yield from self._decode_group(
-                decoder, voice, pending, speed, reference_audio, streaming, limit
+                decoder,
+                voice,
+                pending,
+                speed,
+                reference_audio,
+                streaming,
+                limit,
+                temperature,
             )
 
     def _decode_group(
@@ -722,6 +742,7 @@ class TTSEngine:
         reference_audio: str | None,
         streaming: bool,
         limit: int = MAX_PHONEMES,
+        temperature: float = DEFAULT_TEMPERATURE,
     ) -> Iterator[np.ndarray]:
         """Fit one grouped chunk under the rune limit and decode it.
 
@@ -747,10 +768,12 @@ class TTSEngine:
             try:
                 if streaming:
                     yield from self._decode_stream_one(
-                        decoder, part, voice, speed, reference_audio
+                        decoder, part, voice, speed, reference_audio, temperature
                     )
                 else:
-                    yield self._decode_one(decoder, part, voice, speed, reference_audio)
+                    yield self._decode_one(
+                        decoder, part, voice, speed, reference_audio, temperature
+                    )
                 self._breaker.record_success()
             except Exception as exc:
                 self._breaker.record_failure()
@@ -765,6 +788,7 @@ class TTSEngine:
         voice: str,
         speed: float,
         reference_audio: str | None,
+        temperature: float = DEFAULT_TEMPERATURE,
     ) -> np.ndarray:
         """One batched decode, retried on transient failure.
 
@@ -774,11 +798,13 @@ class TTSEngine:
         directly.
         """
         if self.settings.microbatch and (self._device or "").startswith("cuda"):
-            return self._microbatch.submit(decoder, part, voice, speed, reference_audio)
+            return self._microbatch.submit(
+                decoder, part, voice, speed, reference_audio, temperature
+            )
         attempts = 1 + max(0, self.settings.decode_retries)
         for attempt in range(attempts):
             try:
-                return decoder.decode(part, voice, speed, reference_audio)
+                return decoder.decode(part, voice, speed, reference_audio, temperature)
             except Exception:
                 if attempt + 1 >= attempts:
                     raise
@@ -797,6 +823,7 @@ class TTSEngine:
         voice: str,
         speed: float,
         reference_audio: str | None,
+        temperature: float = DEFAULT_TEMPERATURE,
     ) -> Iterator[np.ndarray]:
         """One streamed decode, retried on a transient failure of its first chunk.
 
@@ -807,7 +834,9 @@ class TTSEngine:
         """
         attempts = 1 + max(0, self.settings.decode_retries)
         for attempt in range(attempts):
-            iterator = decoder.decode_stream(part, voice, speed, reference_audio)
+            iterator = decoder.decode_stream(
+                part, voice, speed, reference_audio, temperature
+            )
             try:
                 first = next(iterator)
             except StopIteration:
@@ -848,10 +877,11 @@ class TTSEngine:
 
     # -- scheduler gate ------------------------------------------------------
 
-    def _acquire(self) -> None:
+    def _acquire(self) -> int:
+        """Take a decode slot; return the queue depth this job waited behind."""
         hint = self._retry_hint()
-        cap = self.runtime.max_inflight_requests
-        concurrency = self.runtime.max_concurrency
+        cap = self.runtime.max_queue
+        concurrency = self.settings.max_concurrency
         wait_started = time.perf_counter()
         with self._gate:
             if cap and self._active + self._queued >= cap:
@@ -864,7 +894,11 @@ class TTSEngine:
                 )
             if self._active < concurrency:
                 self._active += 1
-                return
+                # The queue depth this job waited behind: pure waiting jobs,
+                # never the job itself. The adaptive controller grows the
+                # chunk target on queued == 0, so counting the running job
+                # here would make the grow branch dead code.
+                return self._queued
             self._queued += 1
             try:
                 while self._active >= concurrency:
@@ -875,6 +909,7 @@ class TTSEngine:
             except BaseException:
                 self._queued -= 1
                 raise
+            return self._queued
 
     def _gate_counts(self) -> tuple[int, int]:
         """(running jobs, waiting jobs) right now, read under the gate lock."""
@@ -923,15 +958,14 @@ class TTSEngine:
             "ready": self.is_ready,
             "device": self._device,
             "profile": self.settings.profile,
-            "language": "vi",
             "sample_rate": self.sample_rate,
             "default_voice": self.runtime.default_voice,
             "voices_loaded": len(self._trained_pool),
             "voices_available": len(self.registry.entries()),
             "max_text_chars": self.settings.max_text_chars,
-            "max_concurrency": self.runtime.max_concurrency,
-            "max_inflight_requests": self.runtime.max_inflight_requests,
-            "chunk_target_phonemes": self.runtime.chunk_target_phonemes,
+            "max_concurrency": self.settings.max_concurrency,
+            "max_queue": self.runtime.max_queue,
+            "adaptive": self._adaptive.snapshot(),
             "load_error": self._load_error,
             "load_seconds": self._load_seconds,
             "warmup_seconds": self._warmup_seconds,
@@ -1094,4 +1128,7 @@ class TTSEngine:
                 lines.append(f"{name}_sum {sum(values):.6f}")
                 lines.append(f"{name}_count {len(values)}")
         lines.append(f"vieneu_loop_stall_seconds {self._loop_stall:.6f}")
+        adaptive = self._adaptive.snapshot()
+        lines.append(f"vieneu_chunk_target_runes {adaptive['chunk_target']}")
+        lines.append(f"vieneu_ttfa_ewma_seconds {adaptive['ttfa_ewma']}")
         return "\n".join(lines) + "\n"

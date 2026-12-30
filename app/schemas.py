@@ -10,13 +10,16 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from .config import (
     DEFAULT_RESPONSE_FORMAT,
     DEFAULT_SERVED_NAME,
     RESPONSE_FORMATS,
+    SAMPLE_RATES,
     STREAM_FORMATS,
+    TEMPERATURE_MAX,
+    TEMPERATURE_MIN,
     Settings,
 )
 
@@ -89,89 +92,36 @@ class APIError(Exception):
 class SpeechRequest(BaseModel):
     """Body of ``POST /v1/audio/speech``.
 
-    Supports OpenAI standard fields as well as GPUStack TTS Playground /
-    CustomVoice fields: ``task_type``, ``language``, ``instructions``,
-    ``reference_audio`` / ``ref_audio`` (voice cloning), ``ref_text``,
-    ``format`` and ``enable_streaming`` aliases, and ``text`` / ``prompt``
-    input aliases.
+    OpenAI-standard fields only: ``model``, ``input``, ``voice``,
+    ``response_format``, ``speed`` and ``instructions`` (standard for
+    gpt-4o-mini-tts; the v3 Turbo backbone has no instruction path, so the
+    server accepts and ignores it). Two documented server extensions ride
+    along: ``stream`` + ``stream_format`` for SSE/raw streaming, and
+    ``reference_audio`` for cloned voices. Unknown fields are ignored, like
+    OpenAI does.
     """
 
-    model_config = ConfigDict(extra="allow", populate_by_name=True)
+    model_config = ConfigDict(extra="ignore", populate_by_name=True)
 
     model: str = Field(default=DEFAULT_SERVED_NAME)
     input: str = Field(
         default="", description="Text to synthesize, Vietnamese or English"
     )
-    text: str | None = Field(default=None, description="Alternative alias for input")
-    prompt: str | None = Field(default=None, description="Alternative alias for input")
 
     voice: str | None = Field(default=None)
     response_format: str = Field(default=DEFAULT_RESPONSE_FORMAT)
-    format: str | None = Field(
-        default=None, description="GPUStack alias for response_format"
-    )
 
     speed: float = Field(default=1.0)
-    stream_format: Literal["sse", "audio"] | None = Field(default=None)
-    stream: bool | None = Field(default=None)
-    enable_streaming: bool | None = Field(
-        default=None, description="GPUStack alias for stream"
-    )
-
-    # --- GPUStack Advanced Parameters ---
-    task_type: str | None = Field(default=None)
-    language: str | None = Field(default="vi")
     instructions: str | None = Field(default=None)
-    max_new_tokens: int | None = Field(default=None)
+
+    # --- documented server extensions -----------------------------------------
+    stream: bool | None = Field(default=None)
+    stream_format: Literal["sse", "audio"] | None = Field(default=None)
     reference_audio: str | None = Field(default=None)
-    ref_audio: str | None = Field(default=None)
-    transcript_of_reference_audio: str | None = Field(default=None)
-    ref_text: str | None = Field(default=None)
-    use_speaker_embedding_only: bool | None = Field(default=None)
-
-    @model_validator(mode="before")
-    @classmethod
-    def _normalize_gpustack_and_aliases(cls, data: Any) -> Any:
-        if not isinstance(data, dict):
-            return data
-
-        # 1. Alias input / text / prompt
-        input_val = data.get("input")
-        if not input_val or not str(input_val).strip():
-            fallback_text = data.get("text") or data.get("prompt")
-            if fallback_text and str(fallback_text).strip():
-                data["input"] = str(fallback_text).strip()
-
-        # 2. Alias format -> response_format
-        fmt = data.get("format")
-        if fmt and str(fmt).strip():
-            cur_resp = data.get("response_format")
-            if not cur_resp or cur_resp == DEFAULT_RESPONSE_FORMAT:
-                data["response_format"] = str(fmt).strip().lower()
-
-        # 3. Alias enable_streaming -> stream
-        if "enable_streaming" in data and "stream" not in data:
-            data["stream"] = bool(data["enable_streaming"])
-
-        # 4. Alias ref_audio -> reference_audio
-        if "ref_audio" in data and not data.get("reference_audio"):
-            data["reference_audio"] = data["ref_audio"]
-
-        # 5. Alias ref_text -> transcript_of_reference_audio
-        if "ref_text" in data and not data.get("transcript_of_reference_audio"):
-            data["transcript_of_reference_audio"] = data["ref_text"]
-
-        # 6. Sanitize empty strings to None (Fixes GPUStack Issue #4565)
-        for key in (
-            "reference_audio",
-            "ref_audio",
-            "transcript_of_reference_audio",
-            "ref_text",
-        ):
-            if key in data and isinstance(data[key], str) and not data[key].strip():
-                data[key] = None
-
-        return data
+    #: Output sample rate for telephony clients (48 kHz native by default).
+    sample_rate: int | None = Field(default=None)
+    #: Backbone sampling temperature: prosodic variation (0.2..1.5, 0.8 default).
+    temperature: float | None = Field(default=None)
 
     @field_validator("input")
     @classmethod
@@ -185,6 +135,28 @@ class SpeechRequest(BaseModel):
     def _speed_positive(cls, value: float) -> float:
         if value <= 0:
             raise ValueError("speed must be positive")
+        return value
+
+    @field_validator("sample_rate")
+    @classmethod
+    def _known_sample_rate(cls, value: int | None) -> int | None:
+        if value is None:
+            return None
+        if value not in SAMPLE_RATES:
+            raise ValueError(
+                f"sample_rate must be one of {', '.join(map(str, SAMPLE_RATES))}"
+            )
+        return value
+
+    @field_validator("temperature")
+    @classmethod
+    def _known_temperature(cls, value: float | None) -> float | None:
+        if value is None:
+            return None
+        if not (TEMPERATURE_MIN <= value <= TEMPERATURE_MAX):
+            raise ValueError(
+                f"temperature must be between {TEMPERATURE_MIN} and {TEMPERATURE_MAX}"
+            )
         return value
 
     @field_validator("response_format")
@@ -207,25 +179,6 @@ class SpeechRequest(BaseModel):
             raise ValueError(
                 f"stream_format must be one of {', '.join(STREAM_FORMATS)}"
             )
-        return value
-
-    @field_validator("language")
-    @classmethod
-    def _normalize_language(cls, value: str | None) -> str | None:
-        if not value:
-            return "vi"
-        val = value.strip().lower()
-        if val in ("vietnamese", "tiếng việt", "vi-vn"):
-            return "vi"
-        if val in ("english", "tiếng anh", "en-us", "en-gb"):
-            return "en"
-        return val
-
-    @field_validator("max_new_tokens")
-    @classmethod
-    def _positive_tokens(cls, value: int | None) -> int | None:
-        if value is not None and value <= 0:
-            raise ValueError("max_new_tokens must be positive")
         return value
 
     def check_limits(self, settings: Settings) -> None:

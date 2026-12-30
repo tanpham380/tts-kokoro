@@ -14,6 +14,7 @@ from fastapi.testclient import TestClient
 from app.cache import CacheKey
 from app.config import RuntimeConfig, Settings
 from app.engine import TTSEngine
+from app.microbatch import MicroBatcher
 from app.routers.openai_compat import _keepalive
 from app.security import check_reference
 from app.server import create_app
@@ -96,8 +97,11 @@ def test_microbatch_groups_concurrent_offline_decodes(tmp_path):
     engine, decoder = make_engine(tmp_path, device="cuda", microbatch=True)
     # No CUDA here; force the device so the batcher path activates.
     engine._device = "cuda"
+    # Two decodes must overlap to land in one micro-batch window: a long
+    # window makes the two thread submits deterministic, not a race.
+    engine._microbatch = MicroBatcher(window_seconds=0.5)
     # Two decodes must overlap to land in one micro-batch window.
-    engine.runtime.max_concurrency = 2
+    engine.settings = engine.settings.merge(max_concurrency=2)
     results: dict[str, np.ndarray] = {}
 
     def synth(text: str) -> None:
@@ -112,7 +116,7 @@ def test_microbatch_groups_concurrent_offline_decodes(tmp_path):
     for thread in threads:
         thread.join(timeout=5)
     assert len(decoder.batches) == 1, decoder.batches
-    texts, voice, _speed, _ref = decoder.batches[0]
+    texts, voice, _speed, _ref, _temp = decoder.batches[0]
     assert sorted(texts) == sorted(["Xin chào cả nhà.", "Hôm nay trời đẹp quá."])
     assert voice == "Hải Đăng"
     assert set(results) == {"Xin chào cả nhà.", "Hôm nay trời đẹp quá."}
@@ -128,10 +132,29 @@ def test_microbatch_off_when_disabled(tmp_path):
     assert len(decoder.calls) == 1
 
 
+def test_microbatch_resolves_every_request_over_the_group_cap(tmp_path):
+    """A group over MAX_GROUP decodes in slices; no future is left hanging."""
+    engine, decoder = make_engine(tmp_path, device="cuda", microbatch=True)
+    engine._device = "cuda"
+    engine.settings = engine.settings.merge(max_concurrency=64)
+    results: dict[int, np.ndarray] = {}
+
+    def synth(index: int) -> None:
+        results[index] = engine.synthesize(f"Câu số {index}.", voice="Hải Đăng")
+
+    threads = [threading.Thread(target=synth, args=(index,)) for index in range(40)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+    assert len(results) == 40
+    assert sum(len(batch[0]) for batch in decoder.batches) == 40
+
+
 # -- cache key separation ---------------------------------------------------------
 
 
-def test_cache_key_separates_language_and_reference():
+def test_cache_key_separates_reference():
     base = {
         "text": "hello",
         "voice": "v",
@@ -139,21 +162,10 @@ def test_cache_key_separates_language_and_reference():
         "fmt": "pcm",
         "sample_rate": 48000,
     }
-    vi = CacheKey(language="vi", **base)
-    en = CacheKey(language="en", **base)
-    assert vi != en
     ref_a = CacheKey(ref_fingerprint="aa", **base)
     ref_b = CacheKey(ref_fingerprint="bb", **base)
     assert ref_a != ref_b
     assert CacheKey(**base) == CacheKey(**base)
-
-
-def test_language_change_misses_the_cache(tmp_path):
-    engine, decoder = make_engine(tmp_path)
-    engine.synthesize("Xin chào.", voice="Hải Đăng", language="vi")
-    calls_after_vi = len(decoder.calls)
-    engine.synthesize("Xin chào.", voice="Hải Đăng", language="en")
-    assert len(decoder.calls) == calls_after_vi + 1
 
 
 # -- WebSocket pcm carries no wav header ------------------------------------------
@@ -162,16 +174,22 @@ def test_language_change_misses_the_cache(tmp_path):
 def test_ws_pcm_deltas_never_carry_a_wav_header(tmp_path):
     client, _engine, _decoder, _trainer = make_client(tmp_path)
     with client.websocket_connect("/v1/audio/speech/ws") as ws:
-        ws.send_json({"type": "start", "voice": "Hải Đăng", "response_format": "pcm"})
-        assert ws.receive_json()["type"] == "ready"
-        ws.send_json({"type": "append", "text": "Xin chào."})
+        ws.receive_json()  # session.created
+        ws.send_json(
+            {
+                "type": "session.update",
+                "session": {"voice": "Hải Đăng", "response_format": "pcm"},
+            }
+        )
+        assert ws.receive_json()["type"] == "session.updated"
+        ws.send_json({"type": "input_text.append", "text": "Xin chào."})
         ws.send_json({"type": "end"})
         deltas = []
         while True:
             message = ws.receive_json()
-            if message["type"] == "speech.audio.delta":
+            if message["type"] == "response.output_audio.delta":
                 deltas.append(message)
-            elif message["type"] in ("speech.audio.done", "closed", "error"):
+            elif message["type"] in ("response.done", "closed", "error"):
                 break
     assert deltas, "no audio deltas arrived"
     for delta in deltas:
@@ -184,10 +202,11 @@ def test_ws_pcm_deltas_never_carry_a_wav_header(tmp_path):
 
 
 def test_train_upload_over_the_clip_cap_is_413(tmp_path):
-    client, _engine, _decoder, _trainer = make_client(tmp_path, train_clip_max_bytes=16)
+    # max_upload_mb=1 gives a 1 MiB per-clip cap.
+    client, _engine, _decoder, _trainer = make_client(tmp_path, max_upload_mb=1)
     response = client.post(
         "/v1/voices/train",
-        files=[("files", ("clip.wav", b"x" * 64, "audio/wav"))],
+        files=[("files", ("clip.wav", b"x" * (2 * 1024 * 1024), "audio/wav"))],
         data={"name": "test"},
     )
     assert response.status_code == 413
@@ -196,17 +215,13 @@ def test_train_upload_over_the_clip_cap_is_413(tmp_path):
 
 
 def test_train_upload_over_the_total_cap_is_413(tmp_path):
-    client, _engine, _decoder, _trainer = make_client(
-        tmp_path, train_clip_max_bytes=1 << 20, train_total_max_bytes=32
-    )
-    response = client.post(
-        "/v1/voices/train",
-        files=[
-            ("files", ("a.wav", b"x" * 20, "audio/wav")),
-            ("files", ("b.wav", b"y" * 20, "audio/wav")),
-        ],
-        data={"name": "test"},
-    )
+    # 10 clips of 900 KiB stay under the 1 MiB clip cap but cross the 8 MiB
+    # batch total (8x the clip cap).
+    client, _engine, _decoder, _trainer = make_client(tmp_path, max_upload_mb=1)
+    files = [
+        ("files", (f"clip{i}.wav", b"x" * (900 * 1024), "audio/wav")) for i in range(10)
+    ]
+    response = client.post("/v1/voices/train", files=files, data={"name": "test"})
     assert response.status_code == 413
     assert response.json()["error"]["code"] == "upload_too_large"
 

@@ -20,7 +20,7 @@ Idiomatic, production-grade Python >= 3.11 for a low-latency 48 kHz Vietnamese+E
 ## Modern Python 3.11+ defaults
 
 - **Strict, lightweight types**: use `from __future__ import annotations`, built-in generics (`list[str]`, `dict[str, Any]`, `X | None`), `typing.Protocol` for `Decoder` and `Phonemizer`, `enum.StrEnum` for closed format/state sets, and `@dataclass(slots=True, frozen=True)` for immutable configs and events.
-- **Control flow**: guard early, keep the happy path unindented, and use `match` for WebSocket control messages (`start`, `append`, `flush`, `cancel`, `end`).
+- **Control flow**: guard early, keep the happy path unindented, and use `match` for WebSocket control messages (`session.update`, `input_text.append`, `response.create`, `response.cancel`, `end`).
 - **Stdlib first (Necessity Ladder)**: before adding a dependency or helper, check the repo, Python 3.11+ stdlib (`asyncio`, `collections.OrderedDict`, `collections.deque`, `contextlib.asynccontextmanager`, `hashlib`, `pathlib`, `time.monotonic`, `unicodedata`), and `pyproject.toml`.
 - **Structured logging**: use `logging.getLogger(__name__)` with structured fields and `X-Request-Id`; never `print()` in server code.
 - **Resource hygiene**: manage `ffmpeg` subprocesses, training subprocesses, temp files, locks, and background tasks with `with` / `async with` and explicit `finally` cleanup.
@@ -29,7 +29,7 @@ Idiomatic, production-grade Python >= 3.11 for a low-latency 48 kHz Vietnamese+E
 
 - **Event loop is I/O-only**: offload CPU-bound work (G2P rune counting, `soundfile`/NumPy encoding, dataset prep) to worker threads via `asyncio.to_thread` or a bounded executor.
 - **Isolate training**: run LoRA training in `asyncio.create_subprocess_exec` so CUDA OOM cannot crash the serving process.
-- **Bounded queues and caches**: bound `MAX_INFLIGHT_REQUESTS`, `TRAIN_MAX_QUEUE`, and LRU cache by **both** entry count and total bytes.
+- **Bounded queues and caches**: bound `MAX_QUEUE`, `TRAIN_MAX_QUEUE`, and LRU cache by **both** entry count and total bytes.
 - **Propagate cancellation & barge-in**: on `asyncio.CancelledError` or WebSocket `cancel`, abort queued chunks, kill active `ffmpeg` encoders cleanly, release slots, and re-raise `CancelledError` unless shutting down.
 - **Single owner of stream channels**: one delivery task writes and closes each job's output queue so disconnect mid-stream never double-closes or hangs.
 - **Monotonic clocks**: measure TTFA, decode deadlines, and `Retry-After` hints with `time.monotonic()` / `time.perf_counter()`.
@@ -45,7 +45,7 @@ Idiomatic, production-grade Python >= 3.11 for a low-latency 48 kHz Vietnamese+E
 
 - Write fast, deterministic `pytest` tests using fake `Decoder`, `Phonemizer`, and trainer subprocess doubles (zero GPU, zero network, zero model downloads).
 - Assert exact byte equality of fake decoder 48 kHz samples across Offline, SSE, and WebSocket responses.
-- Test chunk-0 TTFA priority, round-robin fairness, barge-in cancel safety, dynamic `/v1/config` `PATCH`, Vi/En code-switching (`dropped_words == 0`), cache key completeness, and training job state transitions.
+- Test chunk-0 TTFA priority, round-robin fairness, barge-in cancel safety, the adaptive controller's shrink/grow/hold decisions, the read-only `/v1/config` announcement, Vi/En code-switching (`dropped_words == 0`), cache key completeness, and training job state transitions.
 
 ## Verification
 

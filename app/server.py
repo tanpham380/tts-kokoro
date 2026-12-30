@@ -35,9 +35,8 @@ from starlette.staticfiles import StaticFiles
 
 from . import __version__
 from .audio import AudioError
-from .config import RuntimeConfig, Settings
+from .config import CORS_ORIGINS, RuntimeConfig, Settings
 from .engine import EngineError, TTSEngine
-from .logs import install_json_logging
 from .routers import openai_compat, product
 from .routers.context import RouterContext
 from .schemas import APIError
@@ -140,8 +139,6 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
-        if settings.log_json:
-            install_json_logging(settings.log_level)
         logger.info(
             "vieneu-tts-server %s starting: model=%s device=%s precision=%s "
             "port=%s api_key=%s watermark=%s",
@@ -192,7 +189,7 @@ def create_app(
     )
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=list(settings.cors_origins),
+        allow_origins=list(CORS_ORIGINS),
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],

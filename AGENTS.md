@@ -74,6 +74,7 @@ Default tests need no GPU, no network, and no model download (use fake `Decoder`
 | Production gap vs VoxBox and VoiceStudio | `docs/research/production-gap.md` |
 | Serving optimization research (vieneu 3.9.2 internals) | `docs/research/serving-optimization.md` |
 | Production hardening spec (algorithms 1–3, P0 fixes) | `docs/specs/production-hardening.md` |
+| Adaptive config exchange spec (OpenAI/WS standards, adaptive controller) | `docs/specs/adaptive-config-exchange.md` |
 | Server rules: G2P, chunk grouping, scheduler, cache, voices, API, WS, `/v1/config` | `docs/rules/tts.md` |
 | Native output contract & opt-in seam smoothing | `docs/rules/native-output.md` |
 | Python standards & target layout | `docs/rules/python-standards.md` |
@@ -101,7 +102,7 @@ Default tests need no GPU, no network, and no model download (use fake `Decoder`
 3. **Chunk grouping is the performance lever.** Decode the first sentence alone (fast TTFA); group later sentences up to `CHUNK_TARGET_PHONEMES` (200 runes) and split past `510` at clause breaks.
 4. **One owner of the decode path.** Only `EngineCore` touches model weights and CUDA state; the cache serves repeats. Training runs in an isolated subprocess (never OOMs inference).
 5. **Never block the `asyncio` event loop.** G2P rune counting, `ffmpeg` encoding, decode calls, and LoRA training run off the event loop.
-6. **Backpressure, not slowdown.** One admission cap over running plus waiting requests (`MAX_INFLIGHT_REQUESTS`, default 256), bounded train queue, and bounded LRU cache (entries + bytes); when full, shed with `503` + `Retry-After`.
+6. **Backpressure, not slowdown.** One admission cap over running plus waiting requests (`MAX_QUEUE`, auto-tuned from RAM), bounded train queue, and bounded LRU cache (entries + bytes); when full, shed with `503` + `Retry-After`.
 7. **Inference behind protocols + voice registry as data.** `Decoder` and `Phonemizer` protocols allow GPU-free `pytest` with fake doubles; voices persist in `data/voices.json`.
 
 ## Keep in sync (same commit or PR)

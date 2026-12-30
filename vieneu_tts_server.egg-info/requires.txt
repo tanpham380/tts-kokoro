@@ -2,6 +2,7 @@ fastapi>=0.115
 uvicorn[standard]>=0.30
 numpy>=1.24
 soundfile>=0.12
+soxr>=0.3
 huggingface_hub>=0.23
 vieneu==3.9.2
 onnxruntime<1.24,>=1.20

@@ -8,7 +8,6 @@ OpenAI-compatible router stays focused on what external clients call.
 from __future__ import annotations
 
 import base64
-import json
 import logging
 from pathlib import Path
 from typing import Any
@@ -16,7 +15,7 @@ from typing import Any
 from fastapi import APIRouter, Request
 from fastapi.responses import PlainTextResponse, Response
 
-from ..config import HOT_SWAPPABLE, REQUIRES_RELOAD
+from ..config import RESPONSE_FORMATS, SAMPLE_RATES, SPEED_MAX, SPEED_MIN
 from ..security import check_total_bytes, read_upload_capped
 from .context import RouterContext, check_auth
 
@@ -96,48 +95,27 @@ def build_router(ctx: RouterContext) -> APIRouter:
         ).read_text(encoding="utf-8")
         return Response(page, media_type="text/html")
 
-    # -- dynamic config ----------------------------------------------------------
+    # -- config announcement (read-only) -----------------------------------------
 
     @router.get("/v1/config")
     async def get_config(request: Request) -> dict[str, Any]:
+        """The server's configuration, announced read-only.
+
+        There is no ``PATCH`` any more: config is exchanged automatically.
+        The WebSocket session negotiates per-session parameters
+        (``session.update`` / ``session.updated``) and the adaptive controller
+        moves the chunk target with load; this route only announces what the
+        server runs with.
+        """
         check_auth(request, settings)
         snapshot = runtime.snapshot()
-        snapshot["hot_swappable"] = list(HOT_SWAPPABLE)
-        snapshot["requires_reload"] = list(REQUIRES_RELOAD)
-        return snapshot
-
-    @router.patch("/v1/config")
-    async def patch_config(request: Request) -> dict[str, Any]:
-        from ..schemas import APIError
-
-        check_auth(request, settings)
-        try:
-            updates = await request.json()
-        except json.JSONDecodeError as exc:
-            raise APIError(
-                "body must be a JSON object of tunables",
-                status_code=400,
-                code="invalid_config",
-                param="config",
-            ) from exc
-        if not isinstance(updates, dict):
-            raise APIError(
-                "body must be a JSON object of tunables",
-                status_code=400,
-                code="invalid_config",
-                param="config",
-            )
-        # Same lock pair as the registry hot reload: a request never sees a
-        # half-applied world.
-        with engine.registry.lock, runtime.lock:
-            try:
-                snapshot = runtime.apply(updates)
-            except ValueError as exc:
-                raise APIError(
-                    str(exc), status_code=400, code="invalid_config", param="config"
-                ) from exc
-            engine.registry.reload()
-            engine.apply_config(updates)
+        snapshot["sample_rate"] = engine.sample_rate
+        snapshot["sample_rates"] = list(SAMPLE_RATES)
+        snapshot["response_formats"] = list(RESPONSE_FORMATS)
+        snapshot["speed_range"] = [SPEED_MIN, SPEED_MAX]
+        snapshot["max_text_chars"] = settings.max_text_chars
+        snapshot["voices"] = len(engine.registry.entries())
+        snapshot["adaptive"] = engine.adaptive_snapshot()
         return snapshot
 
     # -- voice training -------------------------------------------------------------

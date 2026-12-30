@@ -9,9 +9,9 @@ Two properties matter:
 * **Bounded on both axes.** An entry count alone lets a few long inputs blow
   the memory budget, so the byte total is capped too and the least-recently-used
   entry is evicted until both fit.
-* **Keyed on everything that changes the audio.** Text, voice, speed, format
-  and sample rate all go into the key; omitting any of them would serve the
-  wrong bytes.
+* **Keyed on everything that changes the audio.** Text, voice, speed, format,
+  sample rate and temperature all go into the key; omitting any of them would
+  serve the wrong bytes.
 
 The cache is process-local and thread-safe. It is deliberately not shared
 across workers: a multi-worker deployment would need Redis, and the hit rate
@@ -33,7 +33,6 @@ class CacheKey:
     ``ref_fingerprint`` identifies the reference audio (blake2b of its
     content) or, when there is none, the resolved voice id, so a cloned
     voice's audio is never served for a different reference clip.
-    ``language`` separates the Vi and En decode paths.
     """
 
     text: str
@@ -42,7 +41,7 @@ class CacheKey:
     fmt: str
     sample_rate: int
     ref_fingerprint: str = ""
-    language: str = "vi"
+    temperature: float = 0.8
 
     def digest(self) -> str:
         """A stable short key. ``blake2b`` is faster than SHA-256 and enough here."""
@@ -54,7 +53,7 @@ class CacheKey:
                 self.fmt,
                 str(self.sample_rate),
                 self.ref_fingerprint,
-                self.language,
+                f"{self.temperature:.2f}",
             )
         )
         return hashlib.blake2b(payload.encode("utf-8"), digest_size=16).hexdigest()
