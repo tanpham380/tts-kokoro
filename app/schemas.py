@@ -96,7 +96,7 @@ class SpeechRequest(BaseModel):
     ``response_format``, ``speed`` and ``instructions`` (standard for
     gpt-4o-mini-tts; the v3 Turbo backbone has no instruction path, so the
     server accepts and ignores it). Two documented server extensions ride
-    along: ``stream`` + ``stream_format`` for SSE/raw streaming, and
+    along: ``stream`` or ``stream_format`` for SSE/raw streaming, and
     ``reference_audio`` for cloned voices. Unknown fields are ignored, like
     OpenAI does.
     """

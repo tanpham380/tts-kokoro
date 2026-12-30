@@ -81,7 +81,6 @@ SSE_EVENTS=$(curl -fsS -N -X POST "$BASE_URL/v1/audio/speech" \
     "model": "tts-1",
     "input": "Đây là kiểm tra truyền phát theo từng mẩu âm thanh.",
     "voice": "Mai Anh",
-    "stream": true,
     "stream_format": "sse"
   }' | grep -c "response.output_audio.delta" || true)
 if [ "$SSE_EVENTS" -ge 1 ]; then

@@ -128,7 +128,10 @@ def build_router(ctx: RouterContext) -> APIRouter:
         )
         check_reference(reference, ctx.data_root)
 
-        if not request.stream:
+        # The OpenAI Audio API replaces ``stream: true`` with
+        # ``stream_format``: either field turns streaming on.
+        streaming = bool(request.stream) or request.stream_format is not None
+        if not streaming:
             key = CacheKey(
                 text=request.input,
                 voice=entry.id,

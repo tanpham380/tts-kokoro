@@ -36,7 +36,7 @@ Four documented server extensions:
 | Field | Type | Default | Notes |
 |---|---|---|---|
 | `stream` | bool | false | stream the response instead of returning one file |
-| `stream_format` | str | `audio` | `sse` or `audio`; only when `stream` is true |
+| `stream_format` | str | `audio` | `sse` or `audio`; setting it also turns streaming on |
 | `reference_audio` | str | null | path or http(s) URL to a 3–8 s clip for cloned voices |
 | `sample_rate` | int | 48000 | output rate for telephony clients: `48000`, `24000`, `16000` or `8000` |
 | `temperature` | float | 0.8 | backbone sampling temperature, `0.2..1.5`: higher adds prosodic variation (more human), lower reads flat |
@@ -55,7 +55,7 @@ one chunk.
 
 **Batch** (`stream` false): the whole encoded file in one response body.
 
-**SSE** (`stream` + `stream_format=sse`): `Content-Type: text/event-stream`,
+**SSE** (`stream_format=sse`, with or without `stream: true`): `Content-Type: text/event-stream`,
 header `X-Accel-Buffering: no`. Events:
 
 ```
@@ -70,7 +70,7 @@ data: [DONE]
 
 Idle gaps longer than `STREAM_KEEPALIVE_SECONDS` emit `: keepalive` comments.
 
-**Raw audio stream** (`stream` + `stream_format=audio`): chunked binary.
+**Raw audio stream** (`stream: true` or `stream_format=audio`): chunked binary.
 `wav`/`flac` prepend a `0xFFFFFFFF` sentinel header; `pcm` is headerless
 PCM16LE. Lossy codecs stream through one persistent ffmpeg encoder.
 

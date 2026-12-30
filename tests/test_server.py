@@ -304,6 +304,51 @@ def test_speech_accepts_create_speech_body_with_sse(tmp_path):
     assert body.rstrip().endswith("data: [DONE]")
 
 
+def test_speech_stream_format_sse_alone_enables_sse(tmp_path):
+    client, _engine, decoder, _trainer = make_client(tmp_path)
+    known_decoder(decoder)
+    response = client.post(
+        "/v1/audio/speech",
+        json={
+            "input": "Xin chào.",
+            "response_format": "pcm",
+            "stream_format": "sse",
+        },
+    )
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/event-stream")
+    assert "x-cache" not in response.headers
+    body = response.text
+    assert "event: response.output_audio.delta" in body
+    deltas = [
+        json.loads(line.removeprefix("data: "))
+        for line in body.splitlines()
+        if line.startswith("data: {")
+    ]
+    assert deltas[0]["type"] == "response.output_audio.delta"
+    assert base64.b64decode(deltas[0]["audio"]) == to_pcm16le(
+        np.array([0.0, 0.5, -0.5, 1.0], dtype=np.float32)
+    )
+    assert body.rstrip().endswith("data: [DONE]")
+
+
+def test_speech_stream_format_audio_alone_enables_raw_stream(tmp_path):
+    client, _engine, decoder, _trainer = make_client(tmp_path)
+    known_decoder(decoder)
+    response = client.post(
+        "/v1/audio/speech",
+        json={
+            "input": "Xin chào.",
+            "response_format": "pcm",
+            "stream_format": "audio",
+        },
+    )
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "audio/pcm"
+    assert "x-cache" not in response.headers
+    assert response.content == struct.pack("<4h", 0, 16384, -16384, 32767)
+
+
 def test_speech_accepts_create_speech_body_with_audio_stream(tmp_path):
     client, _engine, decoder, _trainer = make_client(tmp_path)
     known_decoder(decoder)
