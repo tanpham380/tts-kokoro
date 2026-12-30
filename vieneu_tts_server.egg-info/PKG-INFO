@@ -1,6 +1,6 @@
 Metadata-Version: 2.4
 Name: vieneu-tts-server
-Version: 2.0.0
+Version: 2.1.0
 Summary: OpenAI-compatible, streaming-capable Vietnamese TTS API server powered by VieNeu-TTS v3 Turbo
 License: Apache-2.0
 Project-URL: Model, https://huggingface.co/pnnbao-ump/VieNeu-TTS-v3-Turbo

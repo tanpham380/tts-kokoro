@@ -10,7 +10,7 @@ metadata:
 spec:
   content: |
     backend_name: VieNeu-TTS-v3-Turbo-custom
-    default_version: "1.0.2.10"
+    default_version: "2.1.0"
     health_check_path: /v1/models
     description: >-
       VieNeu-TTS v3 Turbo OpenAI-compatible 48 kHz Vietnamese+English TTS server
@@ -22,6 +22,18 @@ spec:
       MODEL_PATH: "{{model_path}}"
       SERVED_MODEL_NAME: "{{model_name}}"
     version_configs:
+      "2.1.0":
+        image_name: phamthanhtanlop92/vieneu-tts-server:v2.1.0-gpu
+        custom_framework: cuda
+        run_command: >-
+          uvicorn app.server:app --host 0.0.0.0 --port {{port}} --log-level info
+      "2.1.0-cpu":
+        image_name: phamthanhtanlop92/vieneu-tts-server:v2.1.0-cpu
+        custom_framework: cpu
+        env:
+          DEVICE: cpu
+        run_command: >-
+          uvicorn app.server:app --host 0.0.0.0 --port {{port}} --log-level info
       "1.0.2.10":
         image_name: phamthanhtanlop92/vieneu-tts-server:v1.0.2.10-gpu
         custom_framework: cuda
