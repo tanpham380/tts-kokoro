@@ -23,7 +23,7 @@ Import `deploy/gpustack-backend.yaml` on the Inference Backends page (or use
   synchronously before serving), so `health_check_path: /v1/models` answers
   `200` from the first probe; GPUStack retries until the port responds.
 - `MODEL_PATH: "{{model_path}}"` (alias `VIENEU_REPO`), `SERVED_MODEL_NAME: "{{model_name}}"`.
-- Version `2.1.0` is `custom_framework: cuda`; `2.1.0-cpu` is
+- Version `2.1.1` is `custom_framework: cuda`; `2.1.1-cpu` is
   `custom_framework: cpu` with `DEVICE=cpu` (precision follows `DEVICE`).
 
 Every `/v1/*` route answers verbatim under the Generic Proxy prefix
